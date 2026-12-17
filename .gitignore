@@ -1,0 +1,9 @@
+node_modules
+dist
+dist-ssr
+*.local
+
+# Bảo mật biến môi trường (không đẩy link CSV thật lên Public Repo)
+.env
+.env.*
+!.env.example

@@ -1,0 +1,332 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body {
+    font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+.active-menu {
+    background-color: #b91c1c !important;
+    color: #fde047 !important;
+    font-weight: bold;
+    border-left: 4px solid #facc15;
+}
+
+.menu-item:hover:not(.active-menu) {
+    background-color: #fef2f2;
+    color: #b91c1c;
+}
+
+th,
+td {
+    border: 1px solid #e5e7eb;
+    text-align: center;
+    vertical-align: middle;
+    padding: 8px 10px;
+}
+
+th {
+    background-color: #b91c1c;
+    color: #fde047;
+    font-weight: 800;
+    position: relative;
+}
+
+th.sortable-th {
+    cursor: pointer;
+    user-select: none;
+    transition: background-color 0.15s ease;
+}
+
+th.sortable-th:hover {
+    background-color: #991b1b !important;
+}
+
+.sort-icon {
+    transition: transform 0.2s ease, opacity 0.2s ease;
+}
+
+.table-container {
+    max-height: calc(100vh - 210px);
+    overflow-y: auto;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+}
+
+.map-scroll-container {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+}
+
+.custom-scrollbar::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb {
+    background: #f87171;
+    border-radius: 4px;
+}
+
+.box-vt {
+    background: #FFFEF2;
+    border: 1.5px solid #FCA5A5;
+    border-radius: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 800;
+    font-size: 15px;
+    color: #8A1414;
+    cursor: pointer;
+    transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+    user-select: none;
+    min-height: 48px;
+}
+
+.box-vt:hover {
+    border-color: #8A1414;
+    color: #8A1414;
+    background: #FFF3A1;
+    transform: scale(1.02);
+    box-shadow: 0 4px 10px rgba(138, 20, 20, 0.2);
+    z-index: 10;
+}
+
+.box-vt.has-stock {
+    background: #FFF9D2;
+    border: 2px solid #8A1414;
+    color: #8A1414;
+    font-weight: 900;
+    box-shadow: 0 2px 5px rgba(138, 20, 20, 0.15);
+}
+
+.box-vt.has-stock:hover {
+    background: #FFF08A;
+    color: #5C0A0A;
+    border-color: #5C0A0A;
+    transform: scale(1.03);
+    box-shadow: 0 4px 12px rgba(138, 20, 20, 0.3);
+    z-index: 10;
+}
+
+.form-input {
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    padding: 10px 12px;
+    width: 100%;
+    outline: none;
+    transition: all 0.2s;
+    background-color: #ffffff;
+}
+
+.form-input:focus {
+    border-color: #b91c1c;
+    box-shadow: 0 0 0 3px rgba(185, 28, 28, 0.15);
+}
+
+.form-label {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: #475569;
+    margin-bottom: 4px;
+    display: block;
+}
+
+.tbl-input {
+    width: 100%;
+    padding: 6px 8px;
+    border: 1px solid #cbd5e1;
+    border-radius: 4px;
+    font-size: 13px;
+    background: #fff;
+    outline: none;
+    min-width: 100px;
+}
+
+.tbl-input:focus {
+    border-color: #dc2626;
+}
+
+select option {
+    color: black;
+    background: white;
+}
+
+/* Tooltip Chuyên nghiệp */
+#customTooltip {
+    position: fixed;
+    background: rgba(127, 29, 29, 0.98);
+    color: white;
+    padding: 12px;
+    border-radius: 12px;
+    font-size: 13px;
+    z-index: 9999;
+    min-width: 300px;
+    max-width: 380px;
+    box-shadow: 0 10px 25px rgba(0, 0, 0, 0.5);
+    border: 2px solid #facc15;
+    transition: opacity 0.2s;
+}
+
+@media (max-width: 767px) {
+    th,
+    td {
+        padding: 6px 6px;
+        font-size: 12px;
+    }
+
+    .table-container {
+        max-height: calc(100vh - 235px);
+    }
+
+    #customTooltip {
+        left: 10px !important;
+        right: 10px !important;
+        top: auto !important;
+        bottom: 12px !important;
+        max-width: calc(100vw - 20px) !important;
+        min-width: unset !important;
+        width: calc(100vw - 20px) !important;
+        max-height: 75vh;
+        overflow-y: auto;
+    }
+
+    .box-vt {
+        font-size: 14px;
+        min-height: 42px;
+    }
+}
+
+@media (min-width: 768px) and (max-width: 1024px) {
+    th,
+    td {
+        padding: 7px 8px;
+        font-size: 12.5px;
+    }
+
+    .table-container {
+        max-height: calc(100vh - 220px);
+    }
+}
+
+/* Column Resizer */
+.col-resizer {
+    position: absolute;
+    top: 0;
+    right: 0;
+    width: 8px;
+    height: 100%;
+    cursor: col-resize;
+    user-select: none;
+    z-index: 30;
+    transition: background-color 0.15s ease;
+}
+
+.col-resizer:hover,
+.col-resizer.resizing {
+    background-color: rgba(220, 38, 38, 0.75) !important;
+    border-right: 2px solid #b91c1c !important;
+}
+
+#standalonePrintContainer {
+    display: none;
+}
+
+@media print {
+    * {
+        font-family: Arial, "Segoe UI", Tahoma, sans-serif !important;
+        -webkit-print-color-adjust: exact !important;
+        print-color-adjust: exact !important;
+        box-sizing: border-box !important;
+    }
+
+    #appShellRoot,
+    aside,
+    header,
+    main,
+    #overlay,
+    #customModal,
+    #transferModal,
+    #modalPrintKiemKe,
+    #modalPrintPhieuCongViec,
+    #loading,
+    #customTooltip,
+    #appToast,
+    .no-print {
+        display: none !important;
+        visibility: hidden !important;
+    }
+
+    body,
+    html,
+    #root {
+        display: block !important;
+        height: auto !important;
+        overflow: visible !important;
+        background: white !important;
+        color: black !important;
+        padding: 0 !important;
+        margin: 0 !important;
+        font-family: Arial, "Segoe UI", Tahoma, sans-serif !important;
+    }
+
+    #standalonePrintContainer {
+        display: block !important;
+        visibility: visible !important;
+        position: absolute !important;
+        left: 0 !important;
+        top: 0 !important;
+        width: 100% !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        background: white !important;
+        color: black !important;
+        font-family: Arial, "Segoe UI", Tahoma, sans-serif !important;
+        z-index: 9999999 !important;
+    }
+
+    #standalonePrintContainer * {
+        visibility: visible !important;
+        font-family: Arial, "Segoe UI", Tahoma, sans-serif !important;
+    }
+
+    @page {
+        size: A4 portrait;
+        margin: 8mm 8mm 8mm 8mm;
+    }
+
+    .print-table {
+        border-collapse: collapse !important;
+        width: 100% !important;
+        margin-top: 8px !important;
+        margin-bottom: 8px !important;
+        font-family: Arial, "Segoe UI", Tahoma, sans-serif !important;
+    }
+
+    .print-table th,
+    .print-table td {
+        border: 1px solid #000 !important;
+        color: #000 !important;
+        padding: 5px 4px !important;
+        font-size: 11px !important;
+        line-height: 1.4 !important;
+        background: transparent !important;
+        font-family: Arial, "Segoe UI", Tahoma, sans-serif !important;
+    }
+
+    .print-table th {
+        background-color: #f2f2f2 !important;
+        font-weight: bold !important;
+        text-align: center !important;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+    }
+
+    tr {
+        page-break-inside: avoid !important;
+    }
+}
