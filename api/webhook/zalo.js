@@ -8,8 +8,9 @@ let cachedStore = null;
 let cachedAt = 0;
 
 const WORKSHOP_ALIASES = {
-    "TP2-LA5": 'THÀNH PHẨM 2 LA5',
-    "TP3-LA5": 'THÀNH PHẨM 3 LA5',
+
+    'TP2-LA5': 'THÀNH PHẨM 2 LA5',
+    'TP3-LA5': 'THÀNH PHẨM 3 - LA5',
 };
 
 const GREETINGS = new Set([
@@ -20,7 +21,7 @@ const HELP_TEXT = [
     'Xin chào! Tôi là Bot tra cứu kho sơn DDC.',
     'Gửi lệnh để xem nhanh số liệu:',
     '- TON <mã VT> : Tồn kho theo mã (VD: TON 11000307)',
-    '- TONDA <mã DA> : Nhập/xuất/tồn theo dự án (VD: TONDA 10625-031)',
+    '- TONDA <mã DA> : Nhập/xuất/tồn theo dự án (VD: TONDA HUNG VUONG)',
     '- BCT <tháng> <xưởng> : Báo cáo tháng (VD: BCT 12 TP2-LA5)',
     '- BC ALL FROM <từ> TO <đến> : Báo cáo toàn bộ',
     '- BC XUONG <xưởng> FROM <từ> TO <đến> : Báo cáo theo xưởng',
@@ -182,7 +183,6 @@ async function fetchCsvRows(url) {
 }
 
 function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
-    // 1. MASTER DỰ ÁN (2 chiều giống dataService.js)
     const duanUpper = {};
     const duanByTenUpper = {};
     if (dataRows.length > 1) {
@@ -195,7 +195,6 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
         }
     }
 
-    // 2. MVT MỚI
     const mvtDict = {};
     const mvtList = [];
     if (mvtRows.length > 1) {
@@ -223,7 +222,6 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
         }
     }
 
-    // 3. GOM GIAO DỊCH NHẬP - XUẤT
     const itemFirstImport = {};
     const txList = [];
 
@@ -302,7 +300,6 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
         return a.order - b.order;
     });
 
-    // 4. TÍNH TỒN KHO & TUỔI TỒN FIFO KÈM TRANSFER POOL
     const invMap = new Map();
     const batchesMap = new Map();
     const transferPool = {};
@@ -451,6 +448,19 @@ function formatUnitTotals(totals) {
         .join(' | ');
 }
 
+function formatSummaryWithBreakdown(rows, valueKey = 'sl') {
+    const totals = groupByUnit(rows, valueKey);
+    if (!totals.length) return '0';
+
+    const sumAll = round3(totals.reduce((acc, item) => acc + (Number(item.total) || 0), 0));
+    const sumStr = sumAll.toLocaleString('vi-VN', { maximumFractionDigits: 3 });
+    const breakdown = totals
+        .map((t) => `${t.total.toLocaleString('vi-VN', { maximumFractionDigits: 3 })} ${t.unit}`)
+        .join(', ');
+
+    return `${sumStr} (trong đó ${breakdown})`;
+}
+
 function truncateLines(lines, maxChars = 1800) {
     const out = [];
     let len = 0;
@@ -468,7 +478,6 @@ function truncateLines(lines, maxChars = 1800) {
 
 function handleCommand(cmd, store) {
     const { inventory = [], mvtList = [], logs = [], updatedAt = 'Chưa rõ' } = store;
-    // Mặc định ẩn giao dịch điều chuyển kho giống TabReport.jsx
     const nonTransferLogs = logs.filter((l) => !l.isTransfer);
 
     if (cmd.type === 'GREETING') return HELP_TEXT;
@@ -493,10 +502,12 @@ function handleCommand(cmd, store) {
             (l) => (l.da || '').toLowerCase().includes(q) || (l.tenda || '').toLowerCase().includes(q)
         );
         if (!rows.length) return `Không tìm thấy giao dịch cho dự án "${cmd.project}".`;
+        const nhapRows = rows.filter((l) => l.type === 'NHẬP');
+        const xuatRows = rows.filter((l) => l.type !== 'NHẬP');
         return [
             `TONDA ${cmd.project} (${rows.length} dòng, ẩn chuyển kho)`,
-            `Nhập theo ĐVT: ${formatUnitTotals(groupByUnit(rows.filter((l) => l.type === 'NHẬP'), 'sl'))}`,
-            `Xuất theo ĐVT: ${formatUnitTotals(groupByUnit(rows.filter((l) => l.type !== 'NHẬP'), 'sl'))}`,
+            `Tổng nhập: ${formatSummaryWithBreakdown(nhapRows, 'sl')}`,
+            `Tổng xuất: ${formatSummaryWithBreakdown(xuatRows, 'sl')}`,
             `Cập nhật: ${updatedAt}`,
         ].join('\n');
     }
@@ -558,11 +569,13 @@ function handleCommand(cmd, store) {
         const title = cmd.type === 'BC_ALL'
             ? `BC ALL (${cmd.from.label} - ${cmd.to.label})`
             : `BC XUONG ${cmd.workshop} (${cmd.from.label} - ${cmd.to.label})`;
+        const nhapRows = rows.filter((l) => l.type === 'NHẬP');
+        const xuatRows = rows.filter((l) => l.type !== 'NHẬP');
         return [
             title,
             `Số dòng: ${rows.length} (ẩn chuyển kho)`,
-            `Tổng nhập theo ĐVT: ${formatUnitTotals(groupByUnit(rows.filter((l) => l.type === 'NHẬP'), 'sl'))}`,
-            `Tổng xuất theo ĐVT: ${formatUnitTotals(groupByUnit(rows.filter((l) => l.type !== 'NHẬP'), 'sl'))}`,
+            `Tổng nhập: ${formatSummaryWithBreakdown(nhapRows, 'sl')}`,
+            `Tổng xuất: ${formatSummaryWithBreakdown(xuatRows, 'sl')}`,
             `Cập nhật: ${updatedAt}`,
         ].join('\n');
     }
@@ -577,10 +590,12 @@ function handleCommand(cmd, store) {
             return d.getMonth() + 1 === monthNum && d.getFullYear() === yearNum &&
                 l.ncc_xuong.toLowerCase().includes(cmd.workshop.toLowerCase());
         });
+        const nhapRows = rows.filter((l) => l.type === 'NHẬP');
+        const xuatRows = rows.filter((l) => l.type !== 'NHẬP');
         return [
             `BCT ${monthNum}/${yearNum} — ${cmd.workshop} (ẩn chuyển kho)`,
-            `Nhập theo ĐVT: ${formatUnitTotals(groupByUnit(rows.filter((l) => l.type === 'NHẬP'), 'sl'))}`,
-            `Xuất theo ĐVT: ${formatUnitTotals(groupByUnit(rows.filter((l) => l.type !== 'NHẬP'), 'sl'))}`,
+            `Tổng nhập: ${formatSummaryWithBreakdown(nhapRows, 'sl')}`,
+            `Tổng xuất: ${formatSummaryWithBreakdown(xuatRows, 'sl')}`,
             `Cập nhật: ${updatedAt}`,
         ].join('\n');
     }
