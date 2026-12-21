@@ -16,8 +16,8 @@ let cachedStore = null;
 let cachedAt = 0;
 
 const WORKSHOP_ALIASES = {
-    'TP2-LA5': 'THÀNH PHẨM 2 LA5',
-    'TP3-LA5': 'THÀNH PHẨM 3 - LA5',
+    'TP2-LA5': 'TP2-LA5',
+    'TP3-LA5': 'TP3-LA5',
 };
 
 const GREETINGS = new Set([
@@ -26,7 +26,7 @@ const GREETINGS = new Set([
 
 const HELP_TEXT = [
     'Xin chào! Tôi là Bot AI tra cứu & phân tích kho sơn DDC.',
-    'Bạn có thể hỏi tự nhiên (VD: "top 5 dự án xuất nhiều nhất tháng 12", "sơn tồn lâu trên 90 ngày", "so sánh xuất TP2-LA5 và TP3-LA5 tháng 12") hoặc dùng lệnh nhanh (ngày DD-MM-YYYY):',
+    'Bạn có thể hỏi tự nhiên (VD: "top 5 dự án xuất nhiều nhất tháng 12", "sơn tồn lâu trên 90 ngày", "tôi muốn xuất các mã này, lấy ở đâu...") hoặc dùng lệnh nhanh (ngày DD-MM-YYYY):',
     '- TON <mã VT> : Tồn kho theo mã',
     '- TONDA <mã DA> : Nhập/xuất/tồn theo dự án',
     '- BCX <xưởng> FROM <từ> TO <đến> : Báo cáo xưởng',
@@ -97,6 +97,31 @@ function normalizeText(s = '') {
 function includesLoose(haystack = '', needle = '') {
     if (!needle) return true;
     return normalizeText(haystack).includes(normalizeText(needle));
+}
+
+function matchFieldLoose(value = '', filterVal = null) {
+    if (!filterVal) return true;
+    if (Array.isArray(filterVal)) {
+        const list = filterVal.map((x) => String(x || '').trim()).filter(Boolean);
+        return !list.length || list.some((item) => includesLoose(value, item));
+    }
+    const raw = String(filterVal).trim();
+    if (!raw) return true;
+    if (raw.includes(',') || raw.includes(';') || raw.includes('\n')) {
+        const list = raw.split(/[,;\n]+/).map((s) => s.trim()).filter(Boolean);
+        return !list.length || list.some((item) => includesLoose(value, item));
+    }
+    return includesLoose(value, raw);
+}
+
+function stripMarkdownForZalo(text = '') {
+    return String(text || '')
+        .replace(/\*\*(.*?)\*\*/g, '$1')
+        .replace(/__(.*?)__/g, '$1')
+        .replace(/(^|\s)\*([^*\n]+)\*(?=\s|[.,!?:;)]|$)/g, '$1$2')
+        .replace(/^\s*#{1,6}\s+/gm, '')
+        .replace(/^\s*\*\s+/gm, '- ')
+        .trim();
 }
 
 function parseQuantityServer(val) {
@@ -284,21 +309,21 @@ async function planWithGemini(rawText) {
         `Ngày hiện tại (VN): ${todayVN} (luôn dùng định dạng ngày DD-MM-YYYY).`,
         'Alias xưởng: TP2-LA5 => "THÀNH PHẨM 2 LA5", TP3-LA5 => "THÀNH PHẨM 3 - LA5".',
         'Hãy trả về DUY NHẤT JSON hợp lệ theo 1 trong 3 dạng sau:',
-        '1) Nếu là lệnh chuẩn đơn giản:',
+        '1) Nếu là lệnh chuẩn đơn giản cho 1 đối tượng:',
         '   {"mode":"command","command":"TON 11000315"}',
-        '2) Nếu cần lọc, gom nhóm, xếp hạng, tính toán chuyên sâu hoặc so sánh (tối đa 2 truy vấn trong mảng queries):',
+        '2) Nếu cần lọc, gom nhóm, xếp hạng, tra nhiều mã cùng lúc hoặc so sánh (tối đa 5 truy vấn trong mảng queries):',
         '   {',
         '     "mode": "analytics",',
         '     "queries": [{',
         '       "label": "Tên ngắn gọn của truy vấn",',
         '       "dataset": "inventory" | "logs" | "mvt",',
         '       "filters": {',
-        '         "ma": string|null,',
-        '         "ten": string|null,',
-        '         "kho": string|null,',
-        '         "vt": string|null,',
-        '         "project": string|null,',
-        '         "workshop": string|null,',
+        '         "ma": string | string[] | null,',
+        '         "ten": string | string[] | null,',
+        '         "kho": string | string[] | null,',
+        '         "vt": string | string[] | null,',
+        '         "project": string | string[] | null,',
+        '         "workshop": string | string[] | null,',
         '         "txType": "NHẬP" | "XUẤT" | "ALL",',
         '         "fromDate": "DD-MM-YYYY"|null,',
         '         "toDate": "DD-MM-YYYY"|null,',
@@ -310,17 +335,19 @@ async function planWithGemini(rawText) {
         '       },',
         '       "groupBy": "none" | "ma" | "kho" | "vt" | "project" | "workshop" | "month" | "dvt",',
         '       "sortBy": "ton_desc" | "ton_asc" | "nhap_desc" | "xuat_desc" | "age_desc" | "date_desc",',
-        '       "limit": number (1..15)',
+        '       "limit": number (1..30)',
         '     }]',
         '   }',
         '3) Nếu là câu hỏi xã giao / hỏi trạng thái bot không cần truy vấn dữ liệu kho:',
-        '   {"mode":"chat","reply":"Câu trả lời ngắn gọn, thân thiện bằng tiếng Việt"}',
+        '   {"mode":"chat","reply":"Câu trả lời ngắn gọn, thân thiện bằng tiếng Việt, không dùng Markdown"}',
         '',
-        'Quy tắc chọn dataset:',
-        '- "inventory": tồn kho hiện tại, vị trí, kho, tuổi tồn (ageDays), tồn ít/nhiều.',
+        'Quy tắc bắt buộc:',
+        '- "inventory": tồn kho hiện tại, vị trí kho/kệ, tuổi tồn (ageDays).',
         '- "logs": lịch sử nhập/xuất theo ngày, tháng, dự án, xưởng/NCC, so sánh xuất/nhập.',
         '- "mvt": quy cách đóng gói, ĐVT, tìm mã/tên sơn trong danh mục.',
-        'Lưu ý: không tự bịa số liệu. Với "tháng 12" nếu không nói năm thì dùng năm của ngày hiện tại.',
+        '- Khi người dùng đưa danh sách NHIỀU mã sơn (VD: 11000496, 11000609, 11000066), truyền TẤT CẢ các mã đó vào mảng filters.ma: ["11000496","11000609","11000066"] trong 1 truy vấn duy nhất.',
+        '- Khi người dùng hỏi vị trí lấy hàng / cần lấy ở đâu để xuất, BẮT BUỘC đặt dataset: "inventory", groupBy: "none", sortBy: "age_desc" (ưu tiên lô cũ nhất theo FIFO) và limit: 25 để giữ đầy đủ vị trí kho/vt.',
+        '- Không tự bịa số liệu. Với "tháng 12" nếu không nói năm thì dùng năm của ngày hiện tại.',
         '',
         `Tin nhắn người dùng: ${rawText}`,
     ].join('\n');
@@ -335,7 +362,7 @@ async function planWithGemini(rawText) {
     try {
         const plan = JSON.parse(res.text);
         return { ok: true, gemini: res, plan };
-    } catch (err) {
+    } catch {
         pushLog('warn', 'GEMINI_PLAN_PARSE_ERR', { preview: res.text.slice(0, 200) });
         return { ok: false, gemini: { ...res, status: 'json_parse_error' }, plan: null };
     }
@@ -638,6 +665,12 @@ function truncateLines(lines, maxChars = 1800) {
     return out.join('\n');
 }
 
+function normalizeFilterWorkshop(val) {
+    if (!val) return null;
+    if (Array.isArray(val)) return val.map((v) => normalizeWorkshop(v));
+    return normalizeWorkshop(val);
+}
+
 // ===== BỘ TÍNH TOÁN & LỌC CHUYÊN SÂU CHO AI =====
 function executeAnalyticsQuery(q, store) {
     const { inventory = [], logs = [], mvtList = [] } = store;
@@ -645,13 +678,13 @@ function executeAnalyticsQuery(q, store) {
     const dataset = q?.dataset || 'inventory';
     const groupBy = q?.groupBy || 'none';
     const sortBy = q?.sortBy || (dataset === 'inventory' ? 'ton_desc' : 'xuat_desc');
-    const limit = Math.min(Math.max(Number(q?.limit) || 10, 1), 15);
+    const limit = Math.min(Math.max(Number(q?.limit) || 15, 1), 30);
     const label = q?.label || dataset.toUpperCase();
 
     if (dataset === 'mvt') {
         const rows = mvtList.filter((m) => {
-            if (f.ma && !includesLoose(m.ma, f.ma)) return false;
-            if (f.ten && !includesLoose(m.ten, f.ten)) return false;
+            if (f.ma && !matchFieldLoose(m.ma, f.ma)) return false;
+            if (f.ten && !matchFieldLoose(m.ten, f.ten)) return false;
             return true;
         });
         return {
@@ -667,10 +700,10 @@ function executeAnalyticsQuery(q, store) {
     if (dataset === 'inventory') {
         const rows = inventory.filter((i) => {
             if (Number(i.ton) <= 0) return false;
-            if (f.ma && !includesLoose(i.ma, f.ma)) return false;
-            if (f.ten && !includesLoose(i.ten, f.ten)) return false;
-            if (f.kho && !includesLoose(i.kho, f.kho)) return false;
-            if (f.vt && !includesLoose(i.vt, f.vt)) return false;
+            if (f.ma && !matchFieldLoose(i.ma, f.ma)) return false;
+            if (f.ten && !matchFieldLoose(i.ten, f.ten)) return false;
+            if (f.kho && !matchFieldLoose(i.kho, f.kho)) return false;
+            if (f.vt && !matchFieldLoose(i.vt, f.vt)) return false;
             if (typeof f.minAgeDays === 'number' && i.ageDays < f.minAgeDays) return false;
             if (typeof f.maxAgeDays === 'number' && i.ageDays > f.maxAgeDays) return false;
             if (typeof f.minQty === 'number' && i.ton < f.minQty) return false;
@@ -694,14 +727,21 @@ function executeAnalyticsQuery(q, store) {
                 g.tonSum += r.ton;
                 if (r.ageDays > g.maxAge) g.maxAge = r.ageDays;
             }
-            const grouped = Array.from(gMap.values()).map((g) => ({
-                key: g.key,
-                name: g.name,
-                count: g.rows.length,
-                tonSum: round3(g.tonSum),
-                tonText: formatTotalsList(groupByUnit(g.rows, 'ton')),
-                maxAgeDays: g.maxAge,
-            }));
+            const grouped = Array.from(gMap.values()).map((g) => {
+                const locs = [...g.rows]
+                    .sort((a, b) => b.ageDays - a.ageDays)
+                    .slice(0, 6)
+                    .map((r) => `${r.kho} | VT: ${r.vt} (${fmtNum(r.ton)} ${r.dvt || ''}, nhập: ${r.oldestDate})`);
+                return {
+                    key: g.key,
+                    name: g.name,
+                    count: g.rows.length,
+                    tonSum: round3(g.tonSum),
+                    tonText: formatTotalsList(groupByUnit(g.rows, 'ton')),
+                    maxAgeDays: g.maxAge,
+                    locations: locs,
+                };
+            });
             grouped.sort((a, b) => {
                 if (sortBy === 'age_desc') return b.maxAgeDays - a.maxAgeDays;
                 if (sortBy === 'ton_asc') return a.tonSum - b.tonSum;
@@ -738,7 +778,7 @@ function executeAnalyticsQuery(q, store) {
     // dataset === 'logs'
     const fromObj = f.fromDate ? parseDateFlexible(f.fromDate) : null;
     const toObj = f.toDate ? parseDateFlexible(f.toDate) : null;
-    const workshopNorm = f.workshop ? normalizeWorkshop(f.workshop) : null;
+    const workshopNorm = normalizeFilterWorkshop(f.workshop);
     const includeTransfer = Boolean(f.includeTransfer);
     const txType = String(f.txType || 'ALL').toUpperCase();
 
@@ -748,12 +788,12 @@ function executeAnalyticsQuery(q, store) {
         if (txType === 'XUẤT' && l.type === 'NHẬP') return false;
         if (fromObj && (!l.ts || l.ts < fromObj.startMs)) return false;
         if (toObj && (!l.ts || l.ts > toObj.endMs)) return false;
-        if (f.ma && !includesLoose(l.ma, f.ma)) return false;
-        if (f.ten && !includesLoose(l.ten, f.ten)) return false;
-        if (f.kho && !includesLoose(l.kho, f.kho)) return false;
-        if (f.vt && !includesLoose(l.vt, f.vt)) return false;
-        if (f.project && !includesLoose(`${l.da} ${l.tenda}`, f.project)) return false;
-        if (workshopNorm && !includesLoose(l.ncc_xuong, workshopNorm)) return false;
+        if (f.ma && !matchFieldLoose(l.ma, f.ma)) return false;
+        if (f.ten && !matchFieldLoose(l.ten, f.ten)) return false;
+        if (f.kho && !matchFieldLoose(l.kho, f.kho)) return false;
+        if (f.vt && !matchFieldLoose(l.vt, f.vt)) return false;
+        if (f.project && !matchFieldLoose(`${l.da} ${l.tenda}`, f.project)) return false;
+        if (workshopNorm && !matchFieldLoose(l.ncc_xuong, workshopNorm)) return false;
         return true;
     });
 
@@ -818,14 +858,15 @@ function executeAnalyticsQuery(q, store) {
 function formatAnalyticsFallback(results, updatedAt) {
     const lines = [];
     for (const r of results) {
-        lines.push(`📊 ${r.label} (${r.matchedCount} dòng)`);
+        lines.push(`${r.label} (${r.matchedCount} dòng)`);
         if (r.dataset === 'inventory') {
             lines.push(`Tổng tồn: ${r.totalTon}`);
             for (const it of r.items || []) {
                 if (r.groupBy) {
                     lines.push(`- ${it.key}${it.name ? ` (${it.name})` : ''}: ${it.tonText} | tồn lâu nhất ${it.maxAgeDays}d`);
+                    for (const loc of it.locations || []) lines.push(`  + ${loc}`);
                 } else {
-                    lines.push(`- ${it.ma} | ${it.kho}/${it.vt} | ${it.ton} | ${it.ageDays}d (nhập: ${it.oldestDate})`);
+                    lines.push(`- ${it.ma} | ${it.kho} | VT: ${it.vt} | ${it.ton} | ${it.ageDays}d (nhập: ${it.oldestDate})`);
                 }
             }
         } else if (r.dataset === 'logs') {
@@ -852,9 +893,10 @@ async function summarizeAnalyticsWithGemini(rawText, results, updatedAt) {
         'Bạn là trợ lý kho sơn DDC trên Zalo. Hãy trả lời câu hỏi của người dùng dựa 100% trên dữ liệu JSON đã được tính toán chính xác dưới đây.',
         'Yêu cầu bắt buộc:',
         '- Tuyệt đối KHÔNG thay đổi, làm tròn lại hay tự bịa thêm số liệu.',
+        '- Nếu là câu hỏi vị trí lấy hàng để xuất, liệt kê rõ từng mã, kho, vị trí (VT), số lượng tồn, ngày nhập và ưu tiên gợi ý lấy lô nhập cũ nhất trước (FIFO). Nếu mã nào không có trong JSON thì báo rõ chưa có tồn kho.',
         '- Giữ đúng định dạng ngày DD-MM-YYYY và tách rõ đơn vị tính (Lít, Kg...).',
-        '- Trình bày ngắn gọn, rõ ràng, dễ đọc trên Zalo (không dùng bảng Markdown, tối đa 1500 ký tự).',
-        '- Luôn chốt cuối bằng dòng: "Cập nhật: ' + updatedAt + '".',
+        '- KHÔNG dùng bất kỳ ký tự Markdown nào (không dùng **, *, #, bảng Markdown). Chỉ dùng văn bản thuần và gạch đầu dòng "- ". Tối đa 1600 ký tự.',
+        `- Luôn chốt cuối bằng dòng: "Cập nhật: ${updatedAt}".`,
         '',
         `Câu hỏi: ${rawText}`,
         `Dữ liệu đã tính:\n${JSON.stringify(results)}`,
@@ -865,7 +907,10 @@ async function summarizeAnalyticsWithGemini(rawText, results, updatedAt) {
         timeoutMs: GEMINI_SUMMARY_TIMEOUT_MS,
         temperature: 0.2,
     });
-    if (res.ok && res.text) return truncateLines(res.text.split('\n'));
+    if (res.ok && res.text) {
+        const cleanText = stripMarkdownForZalo(res.text);
+        return truncateLines(cleanText.split('\n'));
+    }
     return formatAnalyticsFallback(results, updatedAt);
 }
 
@@ -1049,7 +1094,7 @@ export default async function handler(req, res) {
                 pushLog('info', 'AI_PLAN', { mode, queries: planned.plan.queries?.length || 0 });
 
                 if (mode === 'chat' && planned.plan.reply) {
-                    reply = String(planned.plan.reply).trim();
+                    reply = stripMarkdownForZalo(planned.plan.reply);
                 } else if (mode === 'command' && planned.plan.command) {
                     const mapped = parseCommand(planned.plan.command);
                     if (mapped.type !== 'UNKNOWN') {
@@ -1061,7 +1106,7 @@ export default async function handler(req, res) {
                     }
                 } else if (mode === 'analytics' && Array.isArray(planned.plan.queries) && planned.plan.queries.length) {
                     const store = await fetchWarehouseStore(false);
-                    const results = planned.plan.queries.slice(0, 2).map((q) => executeAnalyticsQuery(q, store));
+                    const results = planned.plan.queries.slice(0, 5).map((q) => executeAnalyticsQuery(q, store));
                     reply = await summarizeAnalyticsWithGemini(rawText, results, store.updatedAt);
                     cmd = { type: 'AI_ANALYTICS' };
                 }
