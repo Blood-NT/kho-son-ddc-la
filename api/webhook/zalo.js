@@ -8,8 +8,8 @@ let cachedStore = null;
 let cachedAt = 0;
 
 const WORKSHOP_ALIASES = {
-    'TP2-LA5': 'THÀNH PHẨM 2 LA5',
-    'TP3-LA5': 'THÀNH PHẨM 3 - LA5',
+    'TP2-LA5': 'TP2-LA5',
+    'TP3-LA5': 'TP3-LA5',
 };
 
 const GREETINGS = new Set([
