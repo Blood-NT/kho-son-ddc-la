@@ -4,7 +4,13 @@ import Papa from 'papaparse';
 const DEDUP_TTL_MS = 5 * 60 * 1000;
 const CACHE_TTL_MS = 30 * 1000;
 const GEMINI_TIMEOUT_MS = 6000;
+const MAX_LOG_HISTORY = 100;
+
+const GEMINI_DEFAULT_MODEL = 'gemini-3.5-flash-lite';
+const GEMINI_FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite'];
+
 const seenEvents = new Map();
+const logHistory = [];
 let cachedStore = null;
 let cachedAt = 0;
 
@@ -31,16 +37,37 @@ const HELP_TEXT = [
     '- HELP : Xem lại hướng dẫn này',
 ].join('\n');
 
-function logBot(level, step, meta = {}) {
-    const payload = JSON.stringify({
-        tag: 'ZALO-BOT',
-        ts: new Date().toISOString(),
+function formatNowVN() {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Asia/Ho_Chi_Minh',
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+    }).formatToParts(new Date());
+
+    const get = (t) => parts.find((p) => p.type === t)?.value || '';
+    return `${get('hour')}:${get('minute')}:${get('second')} ${get('day')}-${get('month')}-${get('year')}`;
+}
+
+function pushLog(level, step, meta = {}) {
+    const entry = {
+        time: formatNowVN(),
+        level,
         step,
         ...meta,
-    });
-    if (level === 'error') console.error(payload);
-    else if (level === 'warn') console.warn(payload);
-    else console.log(payload);
+    };
+    logHistory.push(entry);
+    if (logHistory.length > MAX_LOG_HISTORY) logHistory.shift();
+
+    const line = `[ZALO-BOT] [${entry.time}] [${level.toUpperCase()}] ${step} ${JSON.stringify(meta)}`;
+    if (level === 'error') console.error(line);
+    else if (level === 'warn') console.warn(line);
+    else console.log(line);
+    return entry;
 }
 
 function timingSafeEqualStr(a = '', b = '') {
@@ -132,22 +159,6 @@ function formatTsDDMMYYYY(ts) {
     return `${String(d.getDate()).padStart(2, '0')}-${String(d.getMonth() + 1).padStart(2, '0')}-${d.getFullYear()}`;
 }
 
-function formatNowVN() {
-    const parts = new Intl.DateTimeFormat('en-GB', {
-        timeZone: 'Asia/Ho_Chi_Minh',
-        day: '2-digit',
-        month: '2-digit',
-        year: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hour12: false,
-    }).formatToParts(new Date());
-
-    const get = (t) => parts.find((p) => p.type === t)?.value || '';
-    return `${get('hour')}:${get('minute')}:${get('second')} ${get('day')}-${get('month')}-${get('year')}`;
-}
-
 function round3(n) {
     return Math.round((Number(n) || 0) * 1000) / 1000;
 }
@@ -180,10 +191,7 @@ export function parseCommand(rawText = '') {
         const from = parseDateFlexible(m[1]);
         const to = parseDateFlexible(m[2]);
         if (!from || !to || from.startMs > to.endMs) {
-            return {
-                type: 'INVALID',
-                reason: 'Khoảng ngày không hợp lệ (dùng DD-MM-YYYY, từ <= đến).',
-            };
+            return { type: 'INVALID', reason: 'Khoảng ngày không hợp lệ (dùng DD-MM-YYYY, từ <= đến).' };
         }
         return { type: 'BC_ALL', from, to };
     }
@@ -193,10 +201,7 @@ export function parseCommand(rawText = '') {
         const from = parseDateFlexible(m[2]);
         const to = parseDateFlexible(m[3]);
         if (!from || !to || from.startMs > to.endMs) {
-            return {
-                type: 'INVALID',
-                reason: 'Khoảng ngày không hợp lệ (dùng DD-MM-YYYY, từ <= đến).',
-            };
+            return { type: 'INVALID', reason: 'Khoảng ngày không hợp lệ (dùng DD-MM-YYYY, từ <= đến).' };
         }
         return { type: 'BCX', workshop: normalizeWorkshop(m[1]), from, to };
     }
@@ -204,13 +209,74 @@ export function parseCommand(rawText = '') {
     return { type: 'UNKNOWN', rawText: text };
 }
 
+function getGeminiModelCandidates() {
+    const primary = (process.env.GEMINI_MODEL || GEMINI_DEFAULT_MODEL).trim();
+    const list = [primary, ...GEMINI_FALLBACK_MODELS].filter(Boolean);
+    return Array.from(new Set(list));
+}
+
+async function callGeminiModel(model, apiKey, promptText) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const t0 = Date.now();
+
+    const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
+        body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: promptText }] }],
+            generationConfig: { temperature: 0, responseMimeType: 'application/json' },
+        }),
+    });
+
+    const elapsedMs = Date.now() - t0;
+    const bodyText = await res.text();
+
+    if (!res.ok) {
+        pushLog('error', 'GEMINI_HTTP_ERR', {
+            model,
+            status: res.status,
+            elapsedMs,
+            err: bodyText.slice(0, 250),
+        });
+        return {
+            ok: false,
+            statusCode: res.status,
+            status: `http_${res.status}`,
+            model,
+            elapsedMs,
+            error: bodyText.slice(0, 200),
+        };
+    }
+
+    const data = JSON.parse(bodyText);
+    const rawJson = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    const parsed = JSON.parse(rawJson || '{}');
+    const cmdText = typeof parsed?.command === 'string' ? parsed.command.trim() : '';
+
+    if (!cmdText) {
+        pushLog('warn', 'GEMINI_NULL_CMD', { model, elapsedMs });
+        return { ok: true, mapped: null, status: 'null_command', model, elapsedMs, error: null };
+    }
+
+    const mapped = parseCommand(cmdText);
+    if (mapped.type === 'UNKNOWN') {
+        pushLog('warn', 'GEMINI_UNPARSED', { model, elapsedMs, cmdText });
+        return { ok: true, mapped: null, status: 'unparsed', model, elapsedMs, error: cmdText };
+    }
+
+    pushLog('info', 'GEMINI_OK', { model, elapsedMs, cmdText, mappedType: mapped.type });
+    return { ok: true, mapped, status: 'ok', model, cmdText, elapsedMs, error: null };
+}
+
 async function resolveUnknownWithGemini(rawText) {
     const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-    const model = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
+    const candidates = getGeminiModelCandidates();
+    const primaryModel = candidates[0] || GEMINI_DEFAULT_MODEL;
 
     if (!apiKey) {
-        logBot('warn', 'gemini_skipped', { reason: 'missing_GEMINI_API_KEY', model });
-        return { mapped: null, debug: { status: 'missing_key', model } };
+        pushLog('warn', 'GEMINI_SKIP', { reason: 'missing_GEMINI_API_KEY', model: primaryModel });
+        return { mapped: null, status: 'missing_key', model: primaryModel, error: null };
     }
 
     const todayVN = formatNowVN().split(' ')[1];
@@ -230,104 +296,63 @@ async function resolveUnknownWithGemini(rawText) {
         '- BCX <xưởng> FROM DD-MM-YYYY TO DD-MM-YYYY (alias: TP2-LA5, TP3-LA5)',
         'Không tự bịa số liệu, không giải thích ngoài JSON.',
     ].join('\n');
+    const promptText = `${systemPrompt}\n\nTin nhắn: ${rawText}`;
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const startedAt = Date.now();
-
-    try {
-        const res = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
-            body: JSON.stringify({
-                contents: [{ role: 'user', parts: [{ text: `${systemPrompt}\n\nTin nhắn: ${rawText}` }] }],
-                generationConfig: {
-                    temperature: 0,
-                    responseMimeType: 'application/json',
-                },
-            }),
-        });
-
-        const elapsedMs = Date.now() - startedAt;
-        const bodyText = await res.text();
-
-        if (!res.ok) {
-            logBot('error', 'gemini_http_error', {
-                model,
-                status: res.status,
-                elapsedMs,
-                errorPreview: bodyText.slice(0, 300),
-            });
-            return { mapped: null, debug: { status: res.status, model, elapsedMs } };
-        }
-
-        let data;
+    const tried = [];
+    for (let i = 0; i < candidates.length; i++) {
+        const model = candidates[i];
         try {
-            data = JSON.parse(bodyText);
-        } catch {
-            logBot('error', 'gemini_outer_json_error', { model, elapsedMs, preview: bodyText.slice(0, 200) });
-            return { mapped: null, debug: { status: 'outer_json_error', model, elapsedMs } };
-        }
+            const r = await callGeminiModel(model, apiKey, promptText);
+            tried.push({ model, status: r.status, elapsedMs: r.elapsedMs });
 
-        const rawJson = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-        if (!rawJson) {
-            logBot('warn', 'gemini_empty_candidate', {
+            if (r.ok) {
+                return {
+                    mapped: r.mapped || null,
+                    status: r.status,
+                    model,
+                    cmdText: r.cmdText || null,
+                    error: r.error || null,
+                    tried,
+                };
+            }
+
+            if (r.statusCode === 404 && i < candidates.length - 1) {
+                pushLog('warn', 'GEMINI_RETRY_404', { from: model, to: candidates[i + 1] });
+                continue;
+            }
+
+            return {
+                mapped: null,
+                status: r.status,
                 model,
-                elapsedMs,
-                blockReason: data?.promptFeedback?.blockReason || null,
-            });
-            return { mapped: null, debug: { status: 'empty_candidate', model, elapsedMs } };
+                error: r.error,
+                tried,
+            };
+        } catch (err) {
+            const msg = err?.message || String(err);
+            pushLog('error', 'GEMINI_EXC', { model, err: msg });
+            tried.push({ model, status: 'exception', error: msg });
+            return { mapped: null, status: 'exception', model, error: msg, tried };
         }
-
-        let parsed;
-        try {
-            parsed = JSON.parse(rawJson);
-        } catch {
-            logBot('warn', 'gemini_inner_json_error', { model, elapsedMs, rawJson: rawJson.slice(0, 200) });
-            return { mapped: null, debug: { status: 'inner_json_error', model, elapsedMs } };
-        }
-
-        const cmdText = typeof parsed?.command === 'string' ? parsed.command.trim() : '';
-        if (!cmdText) {
-            logBot('info', 'gemini_null_command', { model, elapsedMs, rawText });
-            return { mapped: null, debug: { status: 'null_command', model, elapsedMs } };
-        }
-
-        const mapped = parseCommand(cmdText);
-        if (mapped.type === 'UNKNOWN') {
-            logBot('warn', 'gemini_unparsed_command', { model, elapsedMs, cmdText });
-            return { mapped: null, debug: { status: 'unparsed_command', model, elapsedMs, cmdText } };
-        }
-
-        logBot('info', 'gemini_mapped', { model, elapsedMs, rawText, cmdText, mappedType: mapped.type });
-        return { mapped, debug: { status: 'ok', model, elapsedMs, cmdText } };
-    } catch (err) {
-        const elapsedMs = Date.now() - startedAt;
-        logBot('error', 'gemini_fetch_exception', {
-            model,
-            elapsedMs,
-            name: err?.name || 'Error',
-            message: err?.message || String(err),
-        });
-        return { mapped: null, debug: { status: 'exception', model, elapsedMs, error: err?.message } };
     }
+
+    return { mapped: null, status: 'http_404', model: primaryModel, error: 'All models returned 404', tried };
 }
 
 async function fetchCsvRows(url, label) {
     if (!url) {
-        logBot('warn', 'csv_url_missing', { label });
+        pushLog('warn', 'CSV_MISSING_URL', { label });
         return [];
     }
-    const startedAt = Date.now();
+    const t0 = Date.now();
     const res = await fetch(url, { cache: 'no-store' });
     if (!res.ok) {
-        logBot('error', 'csv_fetch_failed', { label, status: res.status, elapsedMs: Date.now() - startedAt });
+        pushLog('error', 'CSV_ERR', { label, status: res.status, elapsedMs: Date.now() - t0 });
         throw new Error(`CSV fetch failed for ${label} (${res.status})`);
     }
-    const text = await res.text();
-    const parsed = Papa.parse(text, { skipEmptyLines: false });
+    const parsed = Papa.parse(await res.text(), { skipEmptyLines: false });
     const rows = parsed.data || [];
-    logBot('info', 'csv_fetched', { label, rows: rows.length, elapsedMs: Date.now() - startedAt });
+    pushLog('info', 'CSV_OK', { label, rows: rows.length, elapsedMs: Date.now() - t0 });
     return rows;
 }
 
@@ -357,15 +382,7 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
             const slqd = slqdNorm.replace(/[^0-9.]/g, '') || slqdRaw;
             const dvt2 = r[4] ? String(r[4]).trim() : '';
 
-            const obj = {
-                ma,
-                ten,
-                dvt1,
-                slqd,
-                dvt2,
-                quycach: `${dvt1} (${slqd} ${dvt2})`,
-                dvt: dvt2,
-            };
+            const obj = { ma, ten, dvt1, slqd, dvt2, quycach: `${dvt1} (${slqd} ${dvt2})`, dvt: dvt2 };
             if (!mvtDict[ma]) mvtList.push(obj);
             mvtDict[ma] = obj;
         }
@@ -418,22 +435,10 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
             }
 
             txList.push({
-                type,
-                order: idx,
-                ts,
-                dateStr: normalizedDateStr,
-                p,
-                ma,
+                type, order: idx, ts, dateStr: normalizedDateStr, p, ma,
                 ten: String(d[5] || '').trim() || mvtDict[ma]?.ten || '',
                 dvt: String(d[6] || '').trim() || mvtDict[ma]?.dvt || '',
-                sl,
-                da: maDa,
-                tenda: tenDa,
-                ncc_xuong,
-                kho,
-                vt,
-                note,
-                isTransfer,
+                sl, da: maDa, tenda: tenDa, ncc_xuong, kho, vt, note, isTransfer,
             });
         });
     };
@@ -459,9 +464,7 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
         logs.push(tx);
         const key = `${tx.ma}|${tx.kho}|${tx.vt}`;
         if (!invMap.has(key)) {
-            invMap.set(key, {
-                ma: tx.ma, ten: tx.ten, dvt: tx.dvt, kho: tx.kho, vt: tx.vt, nhap: 0, xuat: 0, ton: 0,
-            });
+            invMap.set(key, { ma: tx.ma, ten: tx.ten, dvt: tx.dvt, kho: tx.kho, vt: tx.vt, nhap: 0, xuat: 0, ton: 0 });
             batchesMap.set(key, []);
         }
         const row = invMap.get(key);
@@ -475,7 +478,6 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
                 const transferKey = `${tx.ma}|${tx.p}`;
                 const pool = transferPool[transferKey] || transferPool[tx.p];
                 let needed = tx.sl;
-
                 if (pool && pool.length > 0) {
                     while (pool.length > 0 && needed > 0) {
                         const slice = pool[0];
@@ -501,11 +503,9 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
             row.xuat += tx.sl;
             let deductLeft = tx.sl;
             const transferredSlices = [];
-
             if (batches.length > 1 && batches[0].dateNum > batches[batches.length - 1].dateNum) {
                 batches.sort((a, b) => a.dateNum - b.dateNum);
             }
-
             while (batches.length > 0 && deductLeft > 0) {
                 const b = batches[0];
                 if (b.sl <= deductLeft) {
@@ -518,12 +518,10 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
                     deductLeft = 0;
                 }
             }
-
             if (deductLeft > 0) {
                 const fb = itemFirstImport[tx.ma] || { dateNum: tx.ts, dateStr: tx.dateStr };
                 transferredSlices.push({ dateNum: fb.dateNum, dateStr: fb.dateStr, sl: deductLeft });
             }
-
             if (tx.isTransfer) {
                 const transferKey = `${tx.ma}|${tx.p}`;
                 if (!transferPool[transferKey]) transferPool[transferKey] = [];
@@ -547,18 +545,13 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
         return { ...i, ageDays, oldestDate: oldest?.dateStr || formatTsDDMMYYYY(oldest?.dateNum) };
     });
 
-    return {
-        inventory,
-        mvtList,
-        logs,
-        updatedAt: formatNowVN(),
-    };
+    return { inventory, mvtList, logs, updatedAt: formatNowVN() };
 }
 
 async function fetchWarehouseStore(force = false) {
     const now = Date.now();
     if (!force && cachedStore && now - cachedAt < CACHE_TTL_MS) {
-        logBot('info', 'store_cache_hit', { ageMs: now - cachedAt });
+        pushLog('info', 'STORE_CACHE', { ageMs: now - cachedAt });
         return cachedStore;
     }
 
@@ -576,11 +569,7 @@ async function fetchWarehouseStore(force = false) {
 
     cachedStore = buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows });
     cachedAt = now;
-    logBot('info', 'store_built', {
-        inventoryCount: cachedStore.inventory.length,
-        logsCount: cachedStore.logs.length,
-        mvtCount: cachedStore.mvtList.length,
-    });
+    pushLog('info', 'STORE_READY', { inv: cachedStore.inventory.length, logs: cachedStore.logs.length });
     return cachedStore;
 }
 
@@ -593,10 +582,7 @@ function groupByUnit(rows, valueKey = 'ton') {
         prev.total += Number(r[valueKey]) || 0;
         map.set(key, prev);
     }
-    return Array.from(map.values()).map((v) => ({
-        unit: v.label,
-        total: round3(v.total),
-    }));
+    return Array.from(map.values()).map((v) => ({ unit: v.label, total: round3(v.total) }));
 }
 
 function groupBalanceByUnit(nhapRows, xuatRows) {
@@ -612,10 +598,7 @@ function groupBalanceByUnit(nhapRows, xuatRows) {
     };
     addRows(nhapRows, 1);
     addRows(xuatRows, -1);
-    return Array.from(map.values()).map((v) => ({
-        unit: v.label,
-        total: round3(v.total),
-    }));
+    return Array.from(map.values()).map((v) => ({ unit: v.label, total: round3(v.total) }));
 }
 
 function formatTotalsList(totals) {
@@ -658,14 +641,19 @@ function truncateLines(lines, maxChars = 1800) {
     return out.join('\n');
 }
 
-function handleCommand(cmd, store) {
+function handleCommand(cmd, store, geminiInfo = null) {
     const { inventory = [], mvtList = [], logs = [], updatedAt = 'Chưa rõ' } = store;
     const nonTransferLogs = logs.filter((l) => !l.isTransfer);
 
     if (cmd.type === 'GREETING') return HELP_TEXT;
     if (cmd.type === 'SYNC') return `Mốc đồng bộ gần nhất: ${updatedAt}`;
     if (cmd.type === 'INVALID') return `${cmd.reason}\n\n${HELP_TEXT}`;
-    if (cmd.type === 'UNKNOWN') return `Chưa hiểu "${cmd.rawText}".\n\n${HELP_TEXT}`;
+    if (cmd.type === 'UNKNOWN') {
+        const hint = geminiInfo && geminiInfo.status !== 'ok'
+            ? `\n[Trạng thái Gemini: ${geminiInfo.model}/${geminiInfo.status}${geminiInfo.error ? ` - ${geminiInfo.error}` : ''}]`
+            : '';
+        return `Chưa hiểu "${cmd.rawText}".${hint}\n\n${HELP_TEXT}`;
+    }
 
     if (cmd.type === 'TON') {
         const rows = inventory.filter((i) => i.ma === cmd.code && Number(i.ton) > 0);
@@ -724,23 +712,11 @@ function handleCommand(cmd, store) {
         const matches = mvtList
             .filter((m) => m.ma.toLowerCase().includes(q) || m.ten.toLowerCase().includes(q))
             .sort((a, b) => (a.ma === cmd.query ? 0 : 1) - (b.ma === cmd.query ? 0 : 1));
-
-        if (!matches.length) {
-            return `Không tìm thấy quy cách đóng gói cho "${cmd.query}" (cập nhật: ${updatedAt}).`;
-        }
-
-        const lines = matches.slice(0, 15).map((m) => {
-            const dvt1 = m.dvt1 || 'N/A';
-            const slqd = m.slqd || 'N/A';
-            const dvt2 = m.dvt2 || 'N/A';
-            return `- ${m.ma} | ${m.ten}\n  Quy cách: ${dvt1} (${slqd} ${dvt2}) | ĐVT chuẩn: ${dvt2}`;
-        });
-
-        return truncateLines([
-            `TRACUU "${cmd.query}" (${matches.length} kết quả):`,
-            ...lines,
-            `Cập nhật: ${updatedAt}`,
-        ]);
+        if (!matches.length) return `Không tìm thấy quy cách đóng gói cho "${cmd.query}" (cập nhật: ${updatedAt}).`;
+        const lines = matches.slice(0, 15).map((m) =>
+            `- ${m.ma} | ${m.ten}\n  Quy cách: ${m.dvt1 || 'N/A'} (${m.slqd || 'N/A'} ${m.dvt2 || 'N/A'}) | ĐVT chuẩn: ${m.dvt2 || 'N/A'}`
+        );
+        return truncateLines([`TRACUU "${cmd.query}" (${matches.length} kết quả):`, ...lines, `Cập nhật: ${updatedAt}`]);
     }
 
     if (cmd.type === 'BC_ALL' || cmd.type === 'BCX') {
@@ -750,15 +726,11 @@ function handleCommand(cmd, store) {
             if (cmd.type === 'BCX' && !String(l.ncc_xuong || '').toLowerCase().includes(workshopQ)) return false;
             return true;
         });
-
-        const title =
-            cmd.type === 'BC_ALL'
-                ? `BC ALL (${cmd.from.label} đến ${cmd.to.label})`
-                : `BCX ${cmd.workshop} (${cmd.from.label} đến ${cmd.to.label})`;
-
+        const title = cmd.type === 'BC_ALL'
+            ? `BC ALL (${cmd.from.label} đến ${cmd.to.label})`
+            : `BCX ${cmd.workshop} (${cmd.from.label} đến ${cmd.to.label})`;
         const nhapRows = rows.filter((l) => l.type === 'NHẬP');
         const xuatRows = rows.filter((l) => l.type !== 'NHẬP');
-
         return [
             title,
             `Số dòng: ${rows.length} (ẩn chuyển kho)`,
@@ -775,7 +747,7 @@ function handleCommand(cmd, store) {
 async function sendZaloMessage(chatId, text) {
     const token = process.env.ZALO_BOT_TOKEN;
     if (!token) {
-        logBot('error', 'zalo_token_missing');
+        pushLog('error', 'ZALO_NO_TOKEN');
         throw new Error('Missing ZALO_BOT_TOKEN');
     }
     const res = await fetch(`https://bot-api.zaloplatforms.com/bot${token}/sendMessage`, {
@@ -785,26 +757,41 @@ async function sendZaloMessage(chatId, text) {
     });
     if (!res.ok) {
         const errText = await res.text();
-        logBot('error', 'zalo_send_failed', { status: res.status, errorPreview: errText.slice(0, 200) });
+        pushLog('error', 'ZALO_SEND_ERR', { status: res.status, err: errText.slice(0, 200) });
         throw new Error(`Zalo sendMessage failed (${res.status}): ${errText}`);
     }
-    logBot('info', 'zalo_sent', { chatId: String(chatId), len: text.length });
+    pushLog('info', 'ZALO_SENT', { chatId: String(chatId), len: text.length });
 }
 
 export default async function handler(req, res) {
+    const secretEnv = process.env.ZALO_WEBHOOK_SECRET || '';
+
     if (req.method === 'GET') {
-        logBot('info', 'health_check');
+        if (req.query?.logs === '1') {
+            const qSecret = String(req.query?.secret || '');
+            if (secretEnv && !timingSafeEqualStr(qSecret, secretEnv)) {
+                return res.status(401).json({ ok: false, error: 'Unauthorized' });
+            }
+            return res.status(200).json({
+                ok: true,
+                count: logHistory.length,
+                hasGeminiKey: Boolean((process.env.GEMINI_API_KEY || '').trim()),
+                geminiModels: getGeminiModelCandidates(),
+                logs: logHistory,
+            });
+        }
+        pushLog('info', 'HEALTH');
         return res.status(200).json({ ok: true, service: 'zalo-warehouse-bot' });
     }
+
     if (req.method !== 'POST') {
-        logBot('warn', 'method_not_allowed', { method: req.method });
+        pushLog('warn', 'METHOD_ERR', { method: req.method });
         return res.status(405).json({ ok: false, error: 'Method not allowed' });
     }
 
-    const secretEnv = process.env.ZALO_WEBHOOK_SECRET || '';
     const headerSecret = req.headers['x-bot-api-secret-token'] || req.headers['x-zalo-bot-secret-token'] || '';
     if (secretEnv && !timingSafeEqualStr(headerSecret, secretEnv)) {
-        logBot('warn', 'unauthorized_webhook');
+        pushLog('warn', 'AUTH_ERR');
         return res.status(401).json({ ok: false, error: 'Unauthorized' });
     }
 
@@ -814,48 +801,46 @@ export default async function handler(req, res) {
     const rawText = message?.text ?? payload?.text ?? '';
     const eventId = message?.message_id ?? payload?.event_id ?? payload?.update_id ?? '';
 
-    logBot('info', 'webhook_received', {
+    pushLog('info', 'IN_MSG', {
         eventId: String(eventId || ''),
-        hasChatId: Boolean(chatId),
-        textPreview: String(rawText).slice(0, 80),
+        chatId: chatId ? String(chatId) : null,
+        text: String(rawText),
     });
 
     if (isDuplicateEvent(String(eventId))) {
-        logBot('info', 'webhook_deduped', { eventId: String(eventId) });
+        pushLog('info', 'DEDUP', { eventId: String(eventId) });
         return res.status(200).json({ ok: true, deduped: true });
     }
 
     try {
         let cmd = parseCommand(rawText);
-        let geminiDebug = null;
+        let geminiInfo = null;
 
         if (cmd.type === 'UNKNOWN') {
-            const gem = await resolveUnknownWithGemini(rawText);
-            geminiDebug = gem.debug;
-            if (gem.mapped) cmd = gem.mapped;
+            geminiInfo = await resolveUnknownWithGemini(rawText);
+            if (geminiInfo.mapped) cmd = geminiInfo.mapped;
         }
 
-        logBot('info', 'command_resolved', { cmdType: cmd.type, geminiStatus: geminiDebug?.status || null });
+        pushLog('info', 'CMD', { type: cmd.type, geminiStatus: geminiInfo?.status || null, geminiModel: geminiInfo?.model || null });
 
         const store = ['GREETING', 'INVALID', 'UNKNOWN'].includes(cmd.type)
             ? { inventory: [], mvtList: [], logs: [], updatedAt: null }
             : await fetchWarehouseStore(cmd.type === 'SYNC');
 
-        const reply = handleCommand(cmd, store);
+        const reply = handleCommand(cmd, store, geminiInfo);
         if (chatId) await sendZaloMessage(chatId, reply);
-        return res.status(200).json({ ok: true, cmdType: cmd.type, geminiDebug });
+
+        return res.status(200).json({ ok: true, cmdType: cmd.type, gemini: geminiInfo });
     } catch (err) {
-        logBot('error', 'handler_exception', {
-            name: err?.name || 'Error',
-            message: err?.message || String(err),
-        });
+        const msg = err?.message || String(err);
+        pushLog('error', 'FATAL', { err: msg });
         if (chatId) {
             try {
-                await sendZaloMessage(chatId, 'Hệ thống đang bận truy xuất dữ liệu kho, vui lòng thử lại.');
+                await sendZaloMessage(chatId, `Hệ thống đang bận truy xuất dữ liệu kho (${msg}).`);
             } catch {
                 // ignore
             }
         }
-        return res.status(200).json({ ok: false });
+        return res.status(200).json({ ok: false, error: msg });
     }
 }
