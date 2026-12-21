@@ -3,13 +3,14 @@ import Papa from 'papaparse';
 
 const DEDUP_TTL_MS = 5 * 60 * 1000;
 const CACHE_TTL_MS = 30 * 1000;
+const GEMINI_TIMEOUT_MS = 6000;
 const seenEvents = new Map();
 let cachedStore = null;
 let cachedAt = 0;
 
 const WORKSHOP_ALIASES = {
-    'TP2-LA5': 'TP2-LA5',
-    'TP3-LA5': 'TP3-LA5',
+    'TP2-LA5': 'THÀNH PHẨM 2 LA5',
+    'TP3-LA5': 'THÀNH PHẨM 3 - LA5',
 };
 
 const GREETINGS = new Set([
@@ -18,7 +19,7 @@ const GREETINGS = new Set([
 
 const HELP_TEXT = [
     'Xin chào! Tôi là Bot tra cứu kho sơn DDC.',
-    'Gửi lệnh để xem nhanh số liệu (ngày dạng DD-MM-YYYY):',
+    'Gửi lệnh hoặc hỏi tự nhiên (ngày dạng DD-MM-YYYY):',
     '- TON <mã VT> : Tồn kho theo mã (VD: TON 11000307)',
     '- TONDA <mã DA> : Nhập/xuất/tồn theo dự án (VD: TONDA HUNG VUONG)',
     '- BCX <xưởng> FROM <từ> TO <đến> : Báo cáo xưởng theo ngày (VD: BCX TP2-LA5 FROM 01-12-2026 TO 21-12-2026)',
@@ -189,6 +190,59 @@ export function parseCommand(rawText = '') {
     }
 
     return { type: 'UNKNOWN', rawText: text };
+}
+
+async function resolveUnknownWithGemini(rawText) {
+    const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+    if (!apiKey) return null;
+
+    const model = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
+    const todayVN = formatNowVN().split(' ')[1];
+    const systemPrompt = [
+        'Bạn là bộ chuyển câu hỏi tiếng Việt sang lệnh tra cứu kho sơn DDC.',
+        `Ngày hiện tại (VN): ${todayVN}.`,
+        'Chỉ trả về JSON hợp lệ dạng {"command":"..."} hoặc {"command":null}.',
+        'Các lệnh hợp lệ:',
+        '- HELP',
+        '- SYNC',
+        '- TON <mã VT>',
+        '- TONDA <tên/mã dự án>',
+        '- TRACUU <mã/tên sơn>',
+        '- TIM <từ khóa>',
+        '- KHU <vị trí/kho>',
+        '- BC ALL FROM DD-MM-YYYY TO DD-MM-YYYY',
+        '- BCX <xưởng> FROM DD-MM-YYYY TO DD-MM-YYYY (alias: TP2-LA5, TP3-LA5)',
+        'Không tự bịa số liệu, không giải thích ngoài JSON.',
+    ].join('\n');
+
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
+        body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: `${systemPrompt}\n\nTin nhắn: ${rawText}` }] }],
+            generationConfig: {
+                temperature: 0,
+                responseMimeType: 'application/json',
+            },
+        }),
+    });
+
+    if (!res.ok) return null;
+    const data = await res.json();
+    const rawJson = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    if (!rawJson) return null;
+
+    try {
+        const parsed = JSON.parse(rawJson);
+        const cmdText = typeof parsed?.command === 'string' ? parsed.command.trim() : '';
+        if (!cmdText) return null;
+        const mapped = parseCommand(cmdText);
+        return mapped.type === 'UNKNOWN' ? null : mapped;
+    } catch {
+        return null;
+    }
 }
 
 async function fetchCsvRows(url) {
@@ -525,7 +579,7 @@ function handleCommand(cmd, store) {
     if (cmd.type === 'GREETING') return HELP_TEXT;
     if (cmd.type === 'SYNC') return `Mốc đồng bộ gần nhất: ${updatedAt}`;
     if (cmd.type === 'INVALID') return `${cmd.reason}\n\n${HELP_TEXT}`;
-    if (cmd.type === 'UNKNOWN') return `Chưa hiểu lệnh "${cmd.rawText}".\n\n${HELP_TEXT}`;
+    if (cmd.type === 'UNKNOWN') return `Chưa hiểu "${cmd.rawText}".\n\n${HELP_TEXT}`;
 
     if (cmd.type === 'TON') {
         const rows = inventory.filter((i) => i.ma === cmd.code && Number(i.ton) > 0);
@@ -662,7 +716,12 @@ export default async function handler(req, res) {
     if (isDuplicateEvent(String(eventId))) return res.status(200).json({ ok: true, deduped: true });
 
     try {
-        const cmd = parseCommand(rawText);
+        let cmd = parseCommand(rawText);
+        if (cmd.type === 'UNKNOWN') {
+            const mapped = await resolveUnknownWithGemini(rawText);
+            if (mapped) cmd = mapped;
+        }
+
         const store = ['GREETING', 'INVALID', 'UNKNOWN'].includes(cmd.type)
             ? { inventory: [], mvtList: [], logs: [], updatedAt: null }
             : await fetchWarehouseStore(cmd.type === 'SYNC');
