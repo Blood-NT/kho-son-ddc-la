@@ -3,7 +3,8 @@ import Papa from 'papaparse';
 
 const DEDUP_TTL_MS = 5 * 60 * 1000;
 const CACHE_TTL_MS = 30 * 1000;
-const GEMINI_TIMEOUT_MS = 6000;
+const GEMINI_PLAN_TIMEOUT_MS = 4500;
+const GEMINI_SUMMARY_TIMEOUT_MS = 3500;
 const MAX_LOG_HISTORY = 100;
 
 const GEMINI_DEFAULT_MODEL = 'gemini-3.5-flash-lite';
@@ -24,17 +25,14 @@ const GREETINGS = new Set([
 ]);
 
 const HELP_TEXT = [
-    'Xin chào! Tôi là Bot tra cứu kho sơn DDC.',
-    'Gửi lệnh hoặc hỏi tự nhiên (ngày dạng DD-MM-YYYY):',
-    '- TON <mã VT> : Tồn kho theo mã (VD: TON 11000307)',
-    '- TONDA <mã DA> : Nhập/xuất/tồn theo dự án (VD: TONDA HUNG VUONG)',
-    '- BCX <xưởng> FROM <từ> TO <đến> : Báo cáo xưởng theo ngày (VD: BCX TP2-LA5 FROM 01-12-2026 TO 21-12-2026)',
-    '- BC ALL FROM <từ> TO <đến> : Báo cáo toàn bộ (VD: BC ALL FROM 01-12-2026 TO 31-12-2026)',
-    '- TIM <từ khóa> : Tìm mã/tên sơn',
-    '- TRACUU <mã/tên> : Quy cách & đóng gói sơn (VD: TRACUU 11000307)',
-    '- KHU <vị trí/kho> : Xem hàng theo vị trí hoặc kho (VD: KHU A1)',
-    '- SYNC : Mốc đồng bộ dữ liệu gần nhất',
-    '- HELP : Xem lại hướng dẫn này',
+    'Xin chào! Tôi là Bot AI tra cứu & phân tích kho sơn DDC.',
+    'Bạn có thể hỏi tự nhiên (VD: "top 5 dự án xuất nhiều nhất tháng 12", "sơn tồn lâu trên 90 ngày", "so sánh xuất TP2-LA5 và TP3-LA5 tháng 12") hoặc dùng lệnh nhanh (ngày DD-MM-YYYY):',
+    '- TON <mã VT> : Tồn kho theo mã',
+    '- TONDA <mã DA> : Nhập/xuất/tồn theo dự án',
+    '- BCX <xưởng> FROM <từ> TO <đến> : Báo cáo xưởng',
+    '- BC ALL FROM <từ> TO <đến> : Báo cáo toàn bộ',
+    '- TIM <từ khóa> | TRACUU <mã/tên> | KHU <vị trí/kho>',
+    '- SYNC : Mốc đồng bộ gần nhất | HELP : Hướng dẫn',
 ].join('\n');
 
 function formatNowVN() {
@@ -48,21 +46,14 @@ function formatNowVN() {
         second: '2-digit',
         hour12: false,
     }).formatToParts(new Date());
-
     const get = (t) => parts.find((p) => p.type === t)?.value || '';
     return `${get('hour')}:${get('minute')}:${get('second')} ${get('day')}-${get('month')}-${get('year')}`;
 }
 
 function pushLog(level, step, meta = {}) {
-    const entry = {
-        time: formatNowVN(),
-        level,
-        step,
-        ...meta,
-    };
+    const entry = { time: formatNowVN(), level, step, ...meta };
     logHistory.push(entry);
     if (logHistory.length > MAX_LOG_HISTORY) logHistory.shift();
-
     const line = `[ZALO-BOT] [${entry.time}] [${level.toUpperCase()}] ${step} ${JSON.stringify(meta)}`;
     if (level === 'error') console.error(line);
     else if (level === 'warn') console.warn(line);
@@ -89,8 +80,23 @@ function isDuplicateEvent(eventId) {
 }
 
 function normalizeWorkshop(raw = '') {
-    const key = raw.trim().toUpperCase().replace(/\s+/g, ' ');
-    return WORKSHOP_ALIASES[key] || raw.trim();
+    const key = String(raw || '').trim().toUpperCase().replace(/\s+/g, ' ');
+    return WORKSHOP_ALIASES[key] || String(raw || '').trim();
+}
+
+function normalizeText(s = '') {
+    return String(s || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/đ/g, 'd')
+        .replace(/Đ/g, 'D')
+        .toLowerCase()
+        .trim();
+}
+
+function includesLoose(haystack = '', needle = '') {
+    if (!needle) return true;
+    return normalizeText(haystack).includes(normalizeText(needle));
 }
 
 function parseQuantityServer(val) {
@@ -163,6 +169,10 @@ function round3(n) {
     return Math.round((Number(n) || 0) * 1000) / 1000;
 }
 
+function fmtNum(n) {
+    return round3(n).toLocaleString('vi-VN', { maximumFractionDigits: 3 });
+}
+
 export function parseCommand(rawText = '') {
     const text = String(rawText || '').trim().replace(/\s+/g, ' ');
     if (!text) return { type: 'GREETING' };
@@ -211,132 +221,124 @@ export function parseCommand(rawText = '') {
 
 function getGeminiModelCandidates() {
     const primary = (process.env.GEMINI_MODEL || GEMINI_DEFAULT_MODEL).trim();
-    const list = [primary, ...GEMINI_FALLBACK_MODELS].filter(Boolean);
-    return Array.from(new Set(list));
+    return Array.from(new Set([primary, ...GEMINI_FALLBACK_MODELS].filter(Boolean)));
 }
 
-async function callGeminiModel(model, apiKey, promptText) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const t0 = Date.now();
-
-    const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
-        body: JSON.stringify({
-            contents: [{ role: 'user', parts: [{ text: promptText }] }],
-            generationConfig: { temperature: 0, responseMimeType: 'application/json' },
-        }),
-    });
-
-    const elapsedMs = Date.now() - t0;
-    const bodyText = await res.text();
-
-    if (!res.ok) {
-        pushLog('error', 'GEMINI_HTTP_ERR', {
-            model,
-            status: res.status,
-            elapsedMs,
-            err: bodyText.slice(0, 250),
-        });
-        return {
-            ok: false,
-            statusCode: res.status,
-            status: `http_${res.status}`,
-            model,
-            elapsedMs,
-            error: bodyText.slice(0, 200),
-        };
-    }
-
-    const data = JSON.parse(bodyText);
-    const rawJson = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    const parsed = JSON.parse(rawJson || '{}');
-    const cmdText = typeof parsed?.command === 'string' ? parsed.command.trim() : '';
-
-    if (!cmdText) {
-        pushLog('warn', 'GEMINI_NULL_CMD', { model, elapsedMs });
-        return { ok: true, mapped: null, status: 'null_command', model, elapsedMs, error: null };
-    }
-
-    const mapped = parseCommand(cmdText);
-    if (mapped.type === 'UNKNOWN') {
-        pushLog('warn', 'GEMINI_UNPARSED', { model, elapsedMs, cmdText });
-        return { ok: true, mapped: null, status: 'unparsed', model, elapsedMs, error: cmdText };
-    }
-
-    pushLog('info', 'GEMINI_OK', { model, elapsedMs, cmdText, mappedType: mapped.type });
-    return { ok: true, mapped, status: 'ok', model, cmdText, elapsedMs, error: null };
-}
-
-async function resolveUnknownWithGemini(rawText) {
+async function callGeminiRaw(promptText, { jsonMode = false, timeoutMs = GEMINI_PLAN_TIMEOUT_MS, temperature = 0 } = {}) {
     const apiKey = (process.env.GEMINI_API_KEY || '').trim();
     const candidates = getGeminiModelCandidates();
     const primaryModel = candidates[0] || GEMINI_DEFAULT_MODEL;
 
     if (!apiKey) {
         pushLog('warn', 'GEMINI_SKIP', { reason: 'missing_GEMINI_API_KEY', model: primaryModel });
-        return { mapped: null, status: 'missing_key', model: primaryModel, error: null };
+        return { ok: false, status: 'missing_key', model: primaryModel, text: '', error: 'Missing GEMINI_API_KEY' };
     }
 
-    const todayVN = formatNowVN().split(' ')[1];
-    const systemPrompt = [
-        'Bạn là bộ chuyển câu hỏi tiếng Việt sang lệnh tra cứu kho sơn DDC.',
-        `Ngày hiện tại (VN): ${todayVN}.`,
-        'Chỉ trả về JSON hợp lệ dạng {"command":"..."} hoặc {"command":null}.',
-        'Các lệnh hợp lệ:',
-        '- HELP',
-        '- SYNC',
-        '- TON <mã VT>',
-        '- TONDA <tên/mã dự án>',
-        '- TRACUU <mã/tên sơn>',
-        '- TIM <từ khóa>',
-        '- KHU <vị trí/kho>',
-        '- BC ALL FROM DD-MM-YYYY TO DD-MM-YYYY',
-        '- BCX <xưởng> FROM DD-MM-YYYY TO DD-MM-YYYY (alias: TP2-LA5, TP3-LA5)',
-        'Không tự bịa số liệu, không giải thích ngoài JSON.',
-    ].join('\n');
-    const promptText = `${systemPrompt}\n\nTin nhắn: ${rawText}`;
-
-    const tried = [];
     for (let i = 0; i < candidates.length; i++) {
         const model = candidates[i];
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+        const t0 = Date.now();
         try {
-            const r = await callGeminiModel(model, apiKey, promptText);
-            tried.push({ model, status: r.status, elapsedMs: r.elapsedMs });
+            const generationConfig = { temperature };
+            if (jsonMode) generationConfig.responseMimeType = 'application/json';
 
-            if (r.ok) {
-                return {
-                    mapped: r.mapped || null,
-                    status: r.status,
-                    model,
-                    cmdText: r.cmdText || null,
-                    error: r.error || null,
-                    tried,
-                };
+            const res = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                signal: AbortSignal.timeout(timeoutMs),
+                body: JSON.stringify({
+                    contents: [{ role: 'user', parts: [{ text: promptText }] }],
+                    generationConfig,
+                }),
+            });
+            const elapsedMs = Date.now() - t0;
+            const bodyText = await res.text();
+
+            if (!res.ok) {
+                pushLog('error', 'GEMINI_HTTP_ERR', { model, status: res.status, elapsedMs, err: bodyText.slice(0, 220) });
+                if (res.status === 404 && i < candidates.length - 1) {
+                    pushLog('warn', 'GEMINI_RETRY_404', { from: model, to: candidates[i + 1] });
+                    continue;
+                }
+                return { ok: false, status: `http_${res.status}`, model, text: '', error: bodyText.slice(0, 180) };
             }
 
-            if (r.statusCode === 404 && i < candidates.length - 1) {
-                pushLog('warn', 'GEMINI_RETRY_404', { from: model, to: candidates[i + 1] });
-                continue;
-            }
-
-            return {
-                mapped: null,
-                status: r.status,
-                model,
-                error: r.error,
-                tried,
-            };
+            const data = JSON.parse(bodyText);
+            const outText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+            pushLog('info', 'GEMINI_OK', { model, elapsedMs, jsonMode, len: outText.length });
+            return { ok: true, status: 'ok', model, text: outText.trim(), error: null };
         } catch (err) {
             const msg = err?.message || String(err);
-            pushLog('error', 'GEMINI_EXC', { model, err: msg });
-            tried.push({ model, status: 'exception', error: msg });
-            return { mapped: null, status: 'exception', model, error: msg, tried };
+            pushLog('error', 'GEMINI_EXC', { model, elapsedMs: Date.now() - t0, err: msg });
+            return { ok: false, status: 'exception', model, text: '', error: msg };
         }
     }
 
-    return { mapped: null, status: 'http_404', model: primaryModel, error: 'All models returned 404', tried };
+    return { ok: false, status: 'http_404', model: primaryModel, text: '', error: 'All models returned 404' };
+}
+
+async function planWithGemini(rawText) {
+    const todayVN = formatNowVN().split(' ')[1];
+    const prompt = [
+        'Bạn là AI điều phối truy vấn cho hệ thống quản lý kho sơn DDC.',
+        `Ngày hiện tại (VN): ${todayVN} (luôn dùng định dạng ngày DD-MM-YYYY).`,
+        'Alias xưởng: TP2-LA5 => "THÀNH PHẨM 2 LA5", TP3-LA5 => "THÀNH PHẨM 3 - LA5".',
+        'Hãy trả về DUY NHẤT JSON hợp lệ theo 1 trong 3 dạng sau:',
+        '1) Nếu là lệnh chuẩn đơn giản:',
+        '   {"mode":"command","command":"TON 11000315"}',
+        '2) Nếu cần lọc, gom nhóm, xếp hạng, tính toán chuyên sâu hoặc so sánh (tối đa 2 truy vấn trong mảng queries):',
+        '   {',
+        '     "mode": "analytics",',
+        '     "queries": [{',
+        '       "label": "Tên ngắn gọn của truy vấn",',
+        '       "dataset": "inventory" | "logs" | "mvt",',
+        '       "filters": {',
+        '         "ma": string|null,',
+        '         "ten": string|null,',
+        '         "kho": string|null,',
+        '         "vt": string|null,',
+        '         "project": string|null,',
+        '         "workshop": string|null,',
+        '         "txType": "NHẬP" | "XUẤT" | "ALL",',
+        '         "fromDate": "DD-MM-YYYY"|null,',
+        '         "toDate": "DD-MM-YYYY"|null,',
+        '         "minAgeDays": number|null,',
+        '         "maxAgeDays": number|null,',
+        '         "minQty": number|null,',
+        '         "maxQty": number|null,',
+        '         "includeTransfer": boolean',
+        '       },',
+        '       "groupBy": "none" | "ma" | "kho" | "vt" | "project" | "workshop" | "month" | "dvt",',
+        '       "sortBy": "ton_desc" | "ton_asc" | "nhap_desc" | "xuat_desc" | "age_desc" | "date_desc",',
+        '       "limit": number (1..15)',
+        '     }]',
+        '   }',
+        '3) Nếu là câu hỏi xã giao / hỏi trạng thái bot không cần truy vấn dữ liệu kho:',
+        '   {"mode":"chat","reply":"Câu trả lời ngắn gọn, thân thiện bằng tiếng Việt"}',
+        '',
+        'Quy tắc chọn dataset:',
+        '- "inventory": tồn kho hiện tại, vị trí, kho, tuổi tồn (ageDays), tồn ít/nhiều.',
+        '- "logs": lịch sử nhập/xuất theo ngày, tháng, dự án, xưởng/NCC, so sánh xuất/nhập.',
+        '- "mvt": quy cách đóng gói, ĐVT, tìm mã/tên sơn trong danh mục.',
+        'Lưu ý: không tự bịa số liệu. Với "tháng 12" nếu không nói năm thì dùng năm của ngày hiện tại.',
+        '',
+        `Tin nhắn người dùng: ${rawText}`,
+    ].join('\n');
+
+    const res = await callGeminiRaw(prompt, {
+        jsonMode: true,
+        timeoutMs: GEMINI_PLAN_TIMEOUT_MS,
+        temperature: 0,
+    });
+    if (!res.ok || !res.text) return { ok: false, gemini: res, plan: null };
+
+    try {
+        const plan = JSON.parse(res.text);
+        return { ok: true, gemini: res, plan };
+    } catch (err) {
+        pushLog('warn', 'GEMINI_PLAN_PARSE_ERR', { preview: res.text.slice(0, 200) });
+        return { ok: false, gemini: { ...res, status: 'json_parse_error' }, plan: null };
+    }
 }
 
 async function fetchCsvRows(url, label) {
@@ -604,18 +606,13 @@ function groupBalanceByUnit(nhapRows, xuatRows) {
 function formatTotalsList(totals) {
     if (!totals.length) return '0';
     const sumAll = round3(totals.reduce((acc, item) => acc + (Number(item.total) || 0), 0));
-    const sumStr = sumAll.toLocaleString('vi-VN', { maximumFractionDigits: 3 });
-    const breakdown = totals
-        .map((t) => `${t.total.toLocaleString('vi-VN', { maximumFractionDigits: 3 })} ${t.unit}`)
-        .join(', ');
-    return `${sumStr} (trong đó ${breakdown})`;
+    const breakdown = totals.map((t) => `${fmtNum(t.total)} ${t.unit}`).join(', ');
+    return `${fmtNum(sumAll)} (trong đó ${breakdown})`;
 }
 
 function formatUnitTotals(totals) {
     if (!totals.length) return '0';
-    return totals
-        .map((t) => `${t.total.toLocaleString('vi-VN', { maximumFractionDigits: 3 })} ${t.unit}`)
-        .join(' | ');
+    return totals.map((t) => `${fmtNum(t.total)} ${t.unit}`).join(' | ');
 }
 
 function formatSummaryWithBreakdown(rows, valueKey = 'sl') {
@@ -641,6 +638,237 @@ function truncateLines(lines, maxChars = 1800) {
     return out.join('\n');
 }
 
+// ===== BỘ TÍNH TOÁN & LỌC CHUYÊN SÂU CHO AI =====
+function executeAnalyticsQuery(q, store) {
+    const { inventory = [], logs = [], mvtList = [] } = store;
+    const f = q?.filters || {};
+    const dataset = q?.dataset || 'inventory';
+    const groupBy = q?.groupBy || 'none';
+    const sortBy = q?.sortBy || (dataset === 'inventory' ? 'ton_desc' : 'xuat_desc');
+    const limit = Math.min(Math.max(Number(q?.limit) || 10, 1), 15);
+    const label = q?.label || dataset.toUpperCase();
+
+    if (dataset === 'mvt') {
+        const rows = mvtList.filter((m) => {
+            if (f.ma && !includesLoose(m.ma, f.ma)) return false;
+            if (f.ten && !includesLoose(m.ten, f.ten)) return false;
+            return true;
+        });
+        return {
+            label,
+            dataset: 'mvt',
+            matchedCount: rows.length,
+            items: rows.slice(0, limit).map((m) => ({
+                ma: m.ma, ten: m.ten, quycach: m.quycach, dvt: m.dvt,
+            })),
+        };
+    }
+
+    if (dataset === 'inventory') {
+        const rows = inventory.filter((i) => {
+            if (Number(i.ton) <= 0) return false;
+            if (f.ma && !includesLoose(i.ma, f.ma)) return false;
+            if (f.ten && !includesLoose(i.ten, f.ten)) return false;
+            if (f.kho && !includesLoose(i.kho, f.kho)) return false;
+            if (f.vt && !includesLoose(i.vt, f.vt)) return false;
+            if (typeof f.minAgeDays === 'number' && i.ageDays < f.minAgeDays) return false;
+            if (typeof f.maxAgeDays === 'number' && i.ageDays > f.maxAgeDays) return false;
+            if (typeof f.minQty === 'number' && i.ton < f.minQty) return false;
+            if (typeof f.maxQty === 'number' && i.ton > f.maxQty) return false;
+            return true;
+        });
+
+        const summaryTon = formatTotalsList(groupByUnit(rows, 'ton'));
+
+        if (groupBy !== 'none') {
+            const gMap = new Map();
+            for (const r of rows) {
+                const key = groupBy === 'ma' ? r.ma
+                    : groupBy === 'kho' ? r.kho
+                        : groupBy === 'vt' ? `${r.kho} | ${r.vt}`
+                            : groupBy === 'dvt' ? (r.dvt || 'CHƯA RÕ ĐVT')
+                                : r.ma;
+                if (!gMap.has(key)) gMap.set(key, { key, name: groupBy === 'ma' ? r.ten : '', rows: [], maxAge: 0, tonSum: 0 });
+                const g = gMap.get(key);
+                g.rows.push(r);
+                g.tonSum += r.ton;
+                if (r.ageDays > g.maxAge) g.maxAge = r.ageDays;
+            }
+            const grouped = Array.from(gMap.values()).map((g) => ({
+                key: g.key,
+                name: g.name,
+                count: g.rows.length,
+                tonSum: round3(g.tonSum),
+                tonText: formatTotalsList(groupByUnit(g.rows, 'ton')),
+                maxAgeDays: g.maxAge,
+            }));
+            grouped.sort((a, b) => {
+                if (sortBy === 'age_desc') return b.maxAgeDays - a.maxAgeDays;
+                if (sortBy === 'ton_asc') return a.tonSum - b.tonSum;
+                return b.tonSum - a.tonSum;
+            });
+            return {
+                label,
+                dataset: 'inventory',
+                matchedCount: rows.length,
+                totalTon: summaryTon,
+                groupBy,
+                items: grouped.slice(0, limit),
+            };
+        }
+
+        const sorted = [...rows].sort((a, b) => {
+            if (sortBy === 'age_desc') return b.ageDays - a.ageDays;
+            if (sortBy === 'ton_asc') return a.ton - b.ton;
+            return b.ton - a.ton;
+        });
+        return {
+            label,
+            dataset: 'inventory',
+            matchedCount: rows.length,
+            totalTon: summaryTon,
+            items: sorted.slice(0, limit).map((r) => ({
+                ma: r.ma, ten: r.ten, kho: r.kho, vt: r.vt,
+                ton: `${fmtNum(r.ton)} ${r.dvt || ''}`.trim(),
+                ageDays: r.ageDays, oldestDate: r.oldestDate,
+            })),
+        };
+    }
+
+    // dataset === 'logs'
+    const fromObj = f.fromDate ? parseDateFlexible(f.fromDate) : null;
+    const toObj = f.toDate ? parseDateFlexible(f.toDate) : null;
+    const workshopNorm = f.workshop ? normalizeWorkshop(f.workshop) : null;
+    const includeTransfer = Boolean(f.includeTransfer);
+    const txType = String(f.txType || 'ALL').toUpperCase();
+
+    const rows = logs.filter((l) => {
+        if (!includeTransfer && l.isTransfer) return false;
+        if (txType === 'NHẬP' && l.type !== 'NHẬP') return false;
+        if (txType === 'XUẤT' && l.type === 'NHẬP') return false;
+        if (fromObj && (!l.ts || l.ts < fromObj.startMs)) return false;
+        if (toObj && (!l.ts || l.ts > toObj.endMs)) return false;
+        if (f.ma && !includesLoose(l.ma, f.ma)) return false;
+        if (f.ten && !includesLoose(l.ten, f.ten)) return false;
+        if (f.kho && !includesLoose(l.kho, f.kho)) return false;
+        if (f.vt && !includesLoose(l.vt, f.vt)) return false;
+        if (f.project && !includesLoose(`${l.da} ${l.tenda}`, f.project)) return false;
+        if (workshopNorm && !includesLoose(l.ncc_xuong, workshopNorm)) return false;
+        return true;
+    });
+
+    const nhapRows = rows.filter((l) => l.type === 'NHẬP');
+    const xuatRows = rows.filter((l) => l.type !== 'NHẬP');
+
+    const base = {
+        label,
+        dataset: 'logs',
+        period: fromObj || toObj ? `${fromObj?.label || '...'} đến ${toObj?.label || '...'}` : 'Toàn thời gian',
+        includeTransfer,
+        matchedCount: rows.length,
+        totalNhap: formatSummaryWithBreakdown(nhapRows, 'sl'),
+        totalXuat: formatSummaryWithBreakdown(xuatRows, 'sl'),
+        totalTon: formatBalanceWithBreakdown(nhapRows, xuatRows),
+    };
+
+    if (groupBy !== 'none') {
+        const gMap = new Map();
+        for (const l of rows) {
+            let key = 'KHÁC';
+            if (groupBy === 'project') key = (l.tenda || l.da || 'CHƯA RÕ DỰ ÁN').trim();
+            else if (groupBy === 'workshop') key = (l.ncc_xuong || 'CHƯA RÕ XƯỞNG/NCC').trim();
+            else if (groupBy === 'ma') key = `${l.ma}${l.ten ? ` - ${l.ten}` : ''}`;
+            else if (groupBy === 'kho') key = l.kho;
+            else if (groupBy === 'dvt') key = l.dvt || 'CHƯA RÕ ĐVT';
+            else if (groupBy === 'month') {
+                const d = l.ts ? new Date(l.ts) : null;
+                key = d ? `${String(d.getMonth() + 1).padStart(2, '0')}-${d.getFullYear()}` : 'KHÔNG RÕ';
+            }
+            if (!gMap.has(key)) gMap.set(key, { key, nhap: [], xuat: [], nhapSum: 0, xuatSum: 0 });
+            const g = gMap.get(key);
+            if (l.type === 'NHẬP') {
+                g.nhap.push(l);
+                g.nhapSum += l.sl;
+            } else {
+                g.xuat.push(l);
+                g.xuatSum += l.sl;
+            }
+        }
+        const grouped = Array.from(gMap.values()).map((g) => ({
+            key: g.key,
+            nhapSum: round3(g.nhapSum),
+            xuatSum: round3(g.xuatSum),
+            tonSum: round3(g.nhapSum - g.xuatSum),
+            nhapText: formatSummaryWithBreakdown(g.nhap, 'sl'),
+            xuatText: formatSummaryWithBreakdown(g.xuat, 'sl'),
+            tonText: formatBalanceWithBreakdown(g.nhap, g.xuat),
+        }));
+        grouped.sort((a, b) => {
+            if (sortBy === 'nhap_desc') return b.nhapSum - a.nhapSum;
+            if (sortBy === 'ton_desc') return b.tonSum - a.tonSum;
+            if (sortBy === 'ton_asc') return a.tonSum - b.tonSum;
+            return b.xuatSum - a.xuatSum;
+        });
+        return { ...base, groupBy, items: grouped.slice(0, limit) };
+    }
+
+    return base;
+}
+
+function formatAnalyticsFallback(results, updatedAt) {
+    const lines = [];
+    for (const r of results) {
+        lines.push(`📊 ${r.label} (${r.matchedCount} dòng)`);
+        if (r.dataset === 'inventory') {
+            lines.push(`Tổng tồn: ${r.totalTon}`);
+            for (const it of r.items || []) {
+                if (r.groupBy) {
+                    lines.push(`- ${it.key}${it.name ? ` (${it.name})` : ''}: ${it.tonText} | tồn lâu nhất ${it.maxAgeDays}d`);
+                } else {
+                    lines.push(`- ${it.ma} | ${it.kho}/${it.vt} | ${it.ton} | ${it.ageDays}d (nhập: ${it.oldestDate})`);
+                }
+            }
+        } else if (r.dataset === 'logs') {
+            lines.push(`Kỳ: ${r.period} (${r.includeTransfer ? 'gồm chuyển kho' : 'ẩn chuyển kho'})`);
+            lines.push(`Tổng nhập: ${r.totalNhap}`);
+            lines.push(`Tổng xuất: ${r.totalXuat}`);
+            lines.push(`Tổng tồn: ${r.totalTon}`);
+            for (const it of r.items || []) {
+                lines.push(`- ${it.key}: Nhập ${it.nhapText} | Xuất ${it.xuatText} | Tồn ${it.tonText}`);
+            }
+        } else if (r.dataset === 'mvt') {
+            for (const it of r.items || []) {
+                lines.push(`- ${it.ma} | ${it.ten} | QC: ${it.quycach}`);
+            }
+        }
+        lines.push('');
+    }
+    lines.push(`Cập nhật: ${updatedAt}`);
+    return truncateLines(lines);
+}
+
+async function summarizeAnalyticsWithGemini(rawText, results, updatedAt) {
+    const prompt = [
+        'Bạn là trợ lý kho sơn DDC trên Zalo. Hãy trả lời câu hỏi của người dùng dựa 100% trên dữ liệu JSON đã được tính toán chính xác dưới đây.',
+        'Yêu cầu bắt buộc:',
+        '- Tuyệt đối KHÔNG thay đổi, làm tròn lại hay tự bịa thêm số liệu.',
+        '- Giữ đúng định dạng ngày DD-MM-YYYY và tách rõ đơn vị tính (Lít, Kg...).',
+        '- Trình bày ngắn gọn, rõ ràng, dễ đọc trên Zalo (không dùng bảng Markdown, tối đa 1500 ký tự).',
+        '- Luôn chốt cuối bằng dòng: "Cập nhật: ' + updatedAt + '".',
+        '',
+        `Câu hỏi: ${rawText}`,
+        `Dữ liệu đã tính:\n${JSON.stringify(results)}`,
+    ].join('\n');
+
+    const res = await callGeminiRaw(prompt, {
+        jsonMode: false,
+        timeoutMs: GEMINI_SUMMARY_TIMEOUT_MS,
+        temperature: 0.2,
+    });
+    if (res.ok && res.text) return truncateLines(res.text.split('\n'));
+    return formatAnalyticsFallback(results, updatedAt);
+}
+
 function handleCommand(cmd, store, geminiInfo = null) {
     const { inventory = [], mvtList = [], logs = [], updatedAt = 'Chưa rõ' } = store;
     const nonTransferLogs = logs.filter((l) => !l.isTransfer);
@@ -661,16 +889,14 @@ function handleCommand(cmd, store, geminiInfo = null) {
         return truncateLines([
             `TON ${cmd.code} — ${rows[0].ten || ''}`,
             `Tổng theo ĐVT: ${formatUnitTotals(groupByUnit(rows, 'ton'))}`,
-            ...rows.map((r) => `- ${r.kho} | VT: ${r.vt} | ${round3(r.ton).toLocaleString('vi-VN', { maximumFractionDigits: 3 })} ${r.dvt || ''} | ${r.ageDays}d (nhập: ${r.oldestDate})`),
+            ...rows.map((r) => `- ${r.kho} | VT: ${r.vt} | ${fmtNum(r.ton)} ${r.dvt || ''} | ${r.ageDays}d (nhập: ${r.oldestDate})`),
             `Cập nhật: ${updatedAt}`,
         ]);
     }
 
     if (cmd.type === 'TONDA') {
-        const q = cmd.project.toLowerCase();
-        const rows = nonTransferLogs.filter(
-            (l) => (l.da || '').toLowerCase().includes(q) || (l.tenda || '').toLowerCase().includes(q)
-        );
+        const q = cmd.project;
+        const rows = nonTransferLogs.filter((l) => includesLoose(`${l.da} ${l.tenda}`, q));
         if (!rows.length) return `Không tìm thấy giao dịch cho dự án "${cmd.project}".`;
         const nhapRows = rows.filter((l) => l.type === 'NHẬP');
         const xuatRows = rows.filter((l) => l.type !== 'NHẬP');
@@ -692,14 +918,13 @@ function handleCommand(cmd, store, geminiInfo = null) {
         return truncateLines([
             `KHU ${cmd.zone} (${rows.length} dòng)`,
             `Tổng theo ĐVT: ${formatUnitTotals(groupByUnit(rows, 'ton'))}`,
-            ...rows.map((r) => `- ${r.ma} | ${r.kho} | VT: ${r.vt} | ${round3(r.ton).toLocaleString('vi-VN', { maximumFractionDigits: 3 })} ${r.dvt || ''}`),
+            ...rows.map((r) => `- ${r.ma} | ${r.kho} | VT: ${r.vt} | ${fmtNum(r.ton)} ${r.dvt || ''}`),
             `Cập nhật: ${updatedAt}`,
         ]);
     }
 
     if (cmd.type === 'TIM') {
-        const q = cmd.keyword.toLowerCase();
-        const matches = mvtList.filter((m) => m.ma.toLowerCase().includes(q) || m.ten.toLowerCase().includes(q));
+        const matches = mvtList.filter((m) => includesLoose(`${m.ma} ${m.ten}`, cmd.keyword));
         if (!matches.length) return `Không tìm thấy danh mục VT khớp "${cmd.keyword}".`;
         return truncateLines([
             `TIM "${cmd.keyword}" (${matches.length} kết quả):`,
@@ -708,9 +933,8 @@ function handleCommand(cmd, store, geminiInfo = null) {
     }
 
     if (cmd.type === 'TRACUU') {
-        const q = cmd.query.toLowerCase();
         const matches = mvtList
-            .filter((m) => m.ma.toLowerCase().includes(q) || m.ten.toLowerCase().includes(q))
+            .filter((m) => includesLoose(`${m.ma} ${m.ten}`, cmd.query))
             .sort((a, b) => (a.ma === cmd.query ? 0 : 1) - (b.ma === cmd.query ? 0 : 1));
         if (!matches.length) return `Không tìm thấy quy cách đóng gói cho "${cmd.query}" (cập nhật: ${updatedAt}).`;
         const lines = matches.slice(0, 15).map((m) =>
@@ -720,10 +944,9 @@ function handleCommand(cmd, store, geminiInfo = null) {
     }
 
     if (cmd.type === 'BC_ALL' || cmd.type === 'BCX') {
-        const workshopQ = cmd.type === 'BCX' ? String(cmd.workshop || '').trim().toLowerCase() : '';
         const rows = nonTransferLogs.filter((l) => {
             if (!l.ts || l.ts < cmd.from.startMs || l.ts > cmd.to.endMs) return false;
-            if (cmd.type === 'BCX' && !String(l.ncc_xuong || '').toLowerCase().includes(workshopQ)) return false;
+            if (cmd.type === 'BCX' && !includesLoose(l.ncc_xuong, cmd.workshop)) return false;
             return true;
         });
         const title = cmd.type === 'BC_ALL'
@@ -814,22 +1037,46 @@ export default async function handler(req, res) {
 
     try {
         let cmd = parseCommand(rawText);
+        let reply = '';
         let geminiInfo = null;
 
         if (cmd.type === 'UNKNOWN') {
-            geminiInfo = await resolveUnknownWithGemini(rawText);
-            if (geminiInfo.mapped) cmd = geminiInfo.mapped;
+            const planned = await planWithGemini(rawText);
+            geminiInfo = planned.gemini;
+
+            if (planned.ok && planned.plan) {
+                const { mode } = planned.plan;
+                pushLog('info', 'AI_PLAN', { mode, queries: planned.plan.queries?.length || 0 });
+
+                if (mode === 'chat' && planned.plan.reply) {
+                    reply = String(planned.plan.reply).trim();
+                } else if (mode === 'command' && planned.plan.command) {
+                    const mapped = parseCommand(planned.plan.command);
+                    if (mapped.type !== 'UNKNOWN') {
+                        cmd = mapped;
+                        const store = ['GREETING', 'INVALID'].includes(cmd.type)
+                            ? { inventory: [], mvtList: [], logs: [], updatedAt: null }
+                            : await fetchWarehouseStore(cmd.type === 'SYNC');
+                        reply = handleCommand(cmd, store, geminiInfo);
+                    }
+                } else if (mode === 'analytics' && Array.isArray(planned.plan.queries) && planned.plan.queries.length) {
+                    const store = await fetchWarehouseStore(false);
+                    const results = planned.plan.queries.slice(0, 2).map((q) => executeAnalyticsQuery(q, store));
+                    reply = await summarizeAnalyticsWithGemini(rawText, results, store.updatedAt);
+                    cmd = { type: 'AI_ANALYTICS' };
+                }
+            }
         }
 
-        pushLog('info', 'CMD', { type: cmd.type, geminiStatus: geminiInfo?.status || null, geminiModel: geminiInfo?.model || null });
+        if (!reply) {
+            const store = ['GREETING', 'INVALID', 'UNKNOWN'].includes(cmd.type)
+                ? { inventory: [], mvtList: [], logs: [], updatedAt: null }
+                : await fetchWarehouseStore(cmd.type === 'SYNC');
+            reply = handleCommand(cmd, store, geminiInfo);
+        }
 
-        const store = ['GREETING', 'INVALID', 'UNKNOWN'].includes(cmd.type)
-            ? { inventory: [], mvtList: [], logs: [], updatedAt: null }
-            : await fetchWarehouseStore(cmd.type === 'SYNC');
-
-        const reply = handleCommand(cmd, store, geminiInfo);
+        pushLog('info', 'CMD_DONE', { type: cmd.type, geminiStatus: geminiInfo?.status || null });
         if (chatId) await sendZaloMessage(chatId, reply);
-
         return res.status(200).json({ ok: true, cmdType: cmd.type, gemini: geminiInfo });
     } catch (err) {
         const msg = err?.message || String(err);
