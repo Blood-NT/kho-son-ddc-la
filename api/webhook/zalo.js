@@ -31,6 +31,18 @@ const HELP_TEXT = [
     '- HELP : Xem lại hướng dẫn này',
 ].join('\n');
 
+function logBot(level, step, meta = {}) {
+    const payload = JSON.stringify({
+        tag: 'ZALO-BOT',
+        ts: new Date().toISOString(),
+        step,
+        ...meta,
+    });
+    if (level === 'error') console.error(payload);
+    else if (level === 'warn') console.warn(payload);
+    else console.log(payload);
+}
+
 function timingSafeEqualStr(a = '', b = '') {
     const bufA = Buffer.from(String(a));
     const bufB = Buffer.from(String(b));
@@ -194,9 +206,13 @@ export function parseCommand(rawText = '') {
 
 async function resolveUnknownWithGemini(rawText) {
     const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-    if (!apiKey) return null;
-
     const model = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
+
+    if (!apiKey) {
+        logBot('warn', 'gemini_skipped', { reason: 'missing_GEMINI_API_KEY', model });
+        return { mapped: null, debug: { status: 'missing_key', model } };
+    }
+
     const todayVN = formatNowVN().split(' ')[1];
     const systemPrompt = [
         'Bạn là bộ chuyển câu hỏi tiếng Việt sang lệnh tra cứu kho sơn DDC.',
@@ -216,41 +232,103 @@ async function resolveUnknownWithGemini(rawText) {
     ].join('\n');
 
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
-        body: JSON.stringify({
-            contents: [{ role: 'user', parts: [{ text: `${systemPrompt}\n\nTin nhắn: ${rawText}` }] }],
-            generationConfig: {
-                temperature: 0,
-                responseMimeType: 'application/json',
-            },
-        }),
-    });
-
-    if (!res.ok) return null;
-    const data = await res.json();
-    const rawJson = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    if (!rawJson) return null;
+    const startedAt = Date.now();
 
     try {
-        const parsed = JSON.parse(rawJson);
+        const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
+            body: JSON.stringify({
+                contents: [{ role: 'user', parts: [{ text: `${systemPrompt}\n\nTin nhắn: ${rawText}` }] }],
+                generationConfig: {
+                    temperature: 0,
+                    responseMimeType: 'application/json',
+                },
+            }),
+        });
+
+        const elapsedMs = Date.now() - startedAt;
+        const bodyText = await res.text();
+
+        if (!res.ok) {
+            logBot('error', 'gemini_http_error', {
+                model,
+                status: res.status,
+                elapsedMs,
+                errorPreview: bodyText.slice(0, 300),
+            });
+            return { mapped: null, debug: { status: res.status, model, elapsedMs } };
+        }
+
+        let data;
+        try {
+            data = JSON.parse(bodyText);
+        } catch {
+            logBot('error', 'gemini_outer_json_error', { model, elapsedMs, preview: bodyText.slice(0, 200) });
+            return { mapped: null, debug: { status: 'outer_json_error', model, elapsedMs } };
+        }
+
+        const rawJson = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+        if (!rawJson) {
+            logBot('warn', 'gemini_empty_candidate', {
+                model,
+                elapsedMs,
+                blockReason: data?.promptFeedback?.blockReason || null,
+            });
+            return { mapped: null, debug: { status: 'empty_candidate', model, elapsedMs } };
+        }
+
+        let parsed;
+        try {
+            parsed = JSON.parse(rawJson);
+        } catch {
+            logBot('warn', 'gemini_inner_json_error', { model, elapsedMs, rawJson: rawJson.slice(0, 200) });
+            return { mapped: null, debug: { status: 'inner_json_error', model, elapsedMs } };
+        }
+
         const cmdText = typeof parsed?.command === 'string' ? parsed.command.trim() : '';
-        if (!cmdText) return null;
+        if (!cmdText) {
+            logBot('info', 'gemini_null_command', { model, elapsedMs, rawText });
+            return { mapped: null, debug: { status: 'null_command', model, elapsedMs } };
+        }
+
         const mapped = parseCommand(cmdText);
-        return mapped.type === 'UNKNOWN' ? null : mapped;
-    } catch {
-        return null;
+        if (mapped.type === 'UNKNOWN') {
+            logBot('warn', 'gemini_unparsed_command', { model, elapsedMs, cmdText });
+            return { mapped: null, debug: { status: 'unparsed_command', model, elapsedMs, cmdText } };
+        }
+
+        logBot('info', 'gemini_mapped', { model, elapsedMs, rawText, cmdText, mappedType: mapped.type });
+        return { mapped, debug: { status: 'ok', model, elapsedMs, cmdText } };
+    } catch (err) {
+        const elapsedMs = Date.now() - startedAt;
+        logBot('error', 'gemini_fetch_exception', {
+            model,
+            elapsedMs,
+            name: err?.name || 'Error',
+            message: err?.message || String(err),
+        });
+        return { mapped: null, debug: { status: 'exception', model, elapsedMs, error: err?.message } };
     }
 }
 
-async function fetchCsvRows(url) {
-    if (!url) return [];
+async function fetchCsvRows(url, label) {
+    if (!url) {
+        logBot('warn', 'csv_url_missing', { label });
+        return [];
+    }
+    const startedAt = Date.now();
     const res = await fetch(url, { cache: 'no-store' });
-    if (!res.ok) throw new Error(`CSV fetch failed (${res.status})`);
-    const parsed = Papa.parse(await res.text(), { skipEmptyLines: false });
-    return parsed.data || [];
+    if (!res.ok) {
+        logBot('error', 'csv_fetch_failed', { label, status: res.status, elapsedMs: Date.now() - startedAt });
+        throw new Error(`CSV fetch failed for ${label} (${res.status})`);
+    }
+    const text = await res.text();
+    const parsed = Papa.parse(text, { skipEmptyLines: false });
+    const rows = parsed.data || [];
+    logBot('info', 'csv_fetched', { label, rows: rows.length, elapsedMs: Date.now() - startedAt });
+    return rows;
 }
 
 function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
@@ -479,7 +557,10 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
 
 async function fetchWarehouseStore(force = false) {
     const now = Date.now();
-    if (!force && cachedStore && now - cachedAt < CACHE_TTL_MS) return cachedStore;
+    if (!force && cachedStore && now - cachedAt < CACHE_TTL_MS) {
+        logBot('info', 'store_cache_hit', { ageMs: now - cachedAt });
+        return cachedStore;
+    }
 
     const urlNhap = (process.env.NHAP || process.env.VITE_NHAP || '').trim();
     const urlXuat = (process.env.XUAT || process.env.VITE_XUAT || '').trim();
@@ -487,14 +568,19 @@ async function fetchWarehouseStore(force = false) {
     const urlMvt = (process.env.MVT_MOI || process.env.VITE_MVT_MOI || '').trim();
 
     const [nhapRows, xuatRows, dataRows, mvtRows] = await Promise.all([
-        fetchCsvRows(urlNhap),
-        fetchCsvRows(urlXuat),
-        fetchCsvRows(urlData),
-        fetchCsvRows(urlMvt),
+        fetchCsvRows(urlNhap, 'NHAP'),
+        fetchCsvRows(urlXuat, 'XUAT'),
+        fetchCsvRows(urlData, 'DATA'),
+        fetchCsvRows(urlMvt, 'MVT_MOI'),
     ]);
 
     cachedStore = buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows });
     cachedAt = now;
+    logBot('info', 'store_built', {
+        inventoryCount: cachedStore.inventory.length,
+        logsCount: cachedStore.logs.length,
+        mvtCount: cachedStore.mvtList.length,
+    });
     return cachedStore;
 }
 
@@ -688,22 +774,37 @@ function handleCommand(cmd, store) {
 
 async function sendZaloMessage(chatId, text) {
     const token = process.env.ZALO_BOT_TOKEN;
-    if (!token) throw new Error('Missing ZALO_BOT_TOKEN');
+    if (!token) {
+        logBot('error', 'zalo_token_missing');
+        throw new Error('Missing ZALO_BOT_TOKEN');
+    }
     const res = await fetch(`https://bot-api.zaloplatforms.com/bot${token}/sendMessage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ chat_id: chatId, text }),
     });
-    if (!res.ok) throw new Error(`Zalo sendMessage failed (${res.status}): ${await res.text()}`);
+    if (!res.ok) {
+        const errText = await res.text();
+        logBot('error', 'zalo_send_failed', { status: res.status, errorPreview: errText.slice(0, 200) });
+        throw new Error(`Zalo sendMessage failed (${res.status}): ${errText}`);
+    }
+    logBot('info', 'zalo_sent', { chatId: String(chatId), len: text.length });
 }
 
 export default async function handler(req, res) {
-    if (req.method === 'GET') return res.status(200).json({ ok: true, service: 'zalo-warehouse-bot' });
-    if (req.method !== 'POST') return res.status(405).json({ ok: false, error: 'Method not allowed' });
+    if (req.method === 'GET') {
+        logBot('info', 'health_check');
+        return res.status(200).json({ ok: true, service: 'zalo-warehouse-bot' });
+    }
+    if (req.method !== 'POST') {
+        logBot('warn', 'method_not_allowed', { method: req.method });
+        return res.status(405).json({ ok: false, error: 'Method not allowed' });
+    }
 
     const secretEnv = process.env.ZALO_WEBHOOK_SECRET || '';
     const headerSecret = req.headers['x-bot-api-secret-token'] || req.headers['x-zalo-bot-secret-token'] || '';
     if (secretEnv && !timingSafeEqualStr(headerSecret, secretEnv)) {
+        logBot('warn', 'unauthorized_webhook');
         return res.status(401).json({ ok: false, error: 'Unauthorized' });
     }
 
@@ -713,14 +814,28 @@ export default async function handler(req, res) {
     const rawText = message?.text ?? payload?.text ?? '';
     const eventId = message?.message_id ?? payload?.event_id ?? payload?.update_id ?? '';
 
-    if (isDuplicateEvent(String(eventId))) return res.status(200).json({ ok: true, deduped: true });
+    logBot('info', 'webhook_received', {
+        eventId: String(eventId || ''),
+        hasChatId: Boolean(chatId),
+        textPreview: String(rawText).slice(0, 80),
+    });
+
+    if (isDuplicateEvent(String(eventId))) {
+        logBot('info', 'webhook_deduped', { eventId: String(eventId) });
+        return res.status(200).json({ ok: true, deduped: true });
+    }
 
     try {
         let cmd = parseCommand(rawText);
+        let geminiDebug = null;
+
         if (cmd.type === 'UNKNOWN') {
-            const mapped = await resolveUnknownWithGemini(rawText);
-            if (mapped) cmd = mapped;
+            const gem = await resolveUnknownWithGemini(rawText);
+            geminiDebug = gem.debug;
+            if (gem.mapped) cmd = gem.mapped;
         }
+
+        logBot('info', 'command_resolved', { cmdType: cmd.type, geminiStatus: geminiDebug?.status || null });
 
         const store = ['GREETING', 'INVALID', 'UNKNOWN'].includes(cmd.type)
             ? { inventory: [], mvtList: [], logs: [], updatedAt: null }
@@ -728,9 +843,12 @@ export default async function handler(req, res) {
 
         const reply = handleCommand(cmd, store);
         if (chatId) await sendZaloMessage(chatId, reply);
-        return res.status(200).json({ ok: true });
+        return res.status(200).json({ ok: true, cmdType: cmd.type, geminiDebug });
     } catch (err) {
-        console.error('Zalo webhook error:', err);
+        logBot('error', 'handler_exception', {
+            name: err?.name || 'Error',
+            message: err?.message || String(err),
+        });
         if (chatId) {
             try {
                 await sendZaloMessage(chatId, 'Hệ thống đang bận truy xuất dữ liệu kho, vui lòng thử lại.');
