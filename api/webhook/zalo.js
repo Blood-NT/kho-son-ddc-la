@@ -8,7 +8,6 @@ let cachedStore = null;
 let cachedAt = 0;
 
 const WORKSHOP_ALIASES = {
-
     'TP2-LA5': 'THÀNH PHẨM 2 LA5',
     'TP3-LA5': 'THÀNH PHẨM 3 - LA5',
 };
@@ -19,12 +18,11 @@ const GREETINGS = new Set([
 
 const HELP_TEXT = [
     'Xin chào! Tôi là Bot tra cứu kho sơn DDC.',
-    'Gửi lệnh để xem nhanh số liệu:',
+    'Gửi lệnh để xem nhanh số liệu (ngày dạng DD-MM-YYYY):',
     '- TON <mã VT> : Tồn kho theo mã (VD: TON 11000307)',
     '- TONDA <mã DA> : Nhập/xuất/tồn theo dự án (VD: TONDA HUNG VUONG)',
-    '- BCT <tháng> <xưởng> : Báo cáo tháng (VD: BCT 12 TP2-LA5)',
-    '- BC ALL FROM <từ> TO <đến> : Báo cáo toàn bộ',
-    '- BC XUONG <xưởng> FROM <từ> TO <đến> : Báo cáo theo xưởng',
+    '- BCX <xưởng> FROM <từ> TO <đến> : Báo cáo xưởng theo ngày (VD: BCX TP2-LA5 FROM 01-12-2026 TO 21-12-2026)',
+    '- BC ALL FROM <từ> TO <đến> : Báo cáo toàn bộ (VD: BC ALL FROM 01-12-2026 TO 31-12-2026)',
     '- TIM <từ khóa> : Tìm mã/tên sơn',
     '- TRACUU <mã/tên> : Quy cách & đóng gói sơn (VD: TRACUU 11000307)',
     '- KHU <vị trí/kho> : Xem hàng theo vị trí hoặc kho (VD: KHU A1)',
@@ -87,8 +85,12 @@ function parseQuantityServer(val) {
 function parseDateFlexible(raw = '') {
     const s = String(raw || '').trim();
     let y, m, d;
-    let match = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    let match = s.match(/^(\d{1,2})-(\d{1,2})-(\d{4})$/);
     if (match) {
+        d = Number(match[1]);
+        m = Number(match[2]);
+        y = Number(match[3]);
+    } else if ((match = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/))) {
         d = Number(match[1]);
         m = Number(match[2]);
         y = Number(match[3]);
@@ -96,10 +98,6 @@ function parseDateFlexible(raw = '') {
         y = Number(match[1]);
         m = Number(match[2]);
         d = Number(match[3]);
-    } else if ((match = s.match(/^(\d{1,2})-(\d{1,2})-(\d{4})$/))) {
-        d = Number(match[1]);
-        m = Number(match[2]);
-        y = Number(match[3]);
     } else {
         return null;
     }
@@ -110,7 +108,7 @@ function parseDateFlexible(raw = '') {
     return {
         startMs: new Date(y, m - 1, d, 0, 0, 0, 0).getTime(),
         endMs: new Date(y, m - 1, d, 23, 59, 59, 999).getTime(),
-        label: `${String(d).padStart(2, '0')}/${String(m).padStart(2, '0')}/${y}`,
+        label: `${String(d).padStart(2, '0')}-${String(m).padStart(2, '0')}-${y}`,
     };
 }
 
@@ -118,7 +116,23 @@ function formatTsDDMMYYYY(ts) {
     if (!ts) return 'N/A';
     const d = new Date(ts);
     if (Number.isNaN(d.getTime())) return 'N/A';
-    return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
+    return `${String(d.getDate()).padStart(2, '0')}-${String(d.getMonth() + 1).padStart(2, '0')}-${d.getFullYear()}`;
+}
+
+function formatNowVN() {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Asia/Ho_Chi_Minh',
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+    }).formatToParts(new Date());
+
+    const get = (t) => parts.find((p) => p.type === t)?.value || '';
+    return `${get('hour')}:${get('minute')}:${get('second')} ${get('day')}-${get('month')}-${get('year')}`;
 }
 
 function round3(n) {
@@ -148,27 +162,30 @@ export function parseCommand(rawText = '') {
     m = text.match(/^KHU\s+(.+)$/i);
     if (m) return { type: 'KHU', zone: m[1].trim().toUpperCase() };
 
-    m = text.match(/^BCT\s+(\d{1,2}(?:\/\d{4})?)\s+(.+)$/i);
-    if (m) return { type: 'BCT', monthRaw: m[1], workshop: normalizeWorkshop(m[2]) };
-
     m = text.match(/^BC\s+ALL\s+FROM\s+(\S+)\s+TO\s+(\S+)$/i);
     if (m) {
         const from = parseDateFlexible(m[1]);
         const to = parseDateFlexible(m[2]);
         if (!from || !to || from.startMs > to.endMs) {
-            return { type: 'INVALID', reason: 'Khoảng ngày không hợp lệ (dùng DD/MM/YYYY hoặc YYYY-MM-DD, từ <= đến).' };
+            return {
+                type: 'INVALID',
+                reason: 'Khoảng ngày không hợp lệ (dùng DD-MM-YYYY, từ <= đến).',
+            };
         }
         return { type: 'BC_ALL', from, to };
     }
 
-    m = text.match(/^BC\s+XUONG\s+(.+?)\s+FROM\s+(\S+)\s+TO\s+(\S+)$/i);
+    m = text.match(/^BCX\s+(.+?)\s+FROM\s+(\S+)\s+TO\s+(\S+)$/i);
     if (m) {
         const from = parseDateFlexible(m[2]);
         const to = parseDateFlexible(m[3]);
         if (!from || !to || from.startMs > to.endMs) {
-            return { type: 'INVALID', reason: 'Khoảng ngày không hợp lệ (dùng DD/MM/YYYY hoặc YYYY-MM-DD, từ <= đến).' };
+            return {
+                type: 'INVALID',
+                reason: 'Khoảng ngày không hợp lệ (dùng DD-MM-YYYY, từ <= đến).',
+            };
         }
-        return { type: 'BC_XUONG', workshop: normalizeWorkshop(m[1]), from, to };
+        return { type: 'BCX', workshop: normalizeWorkshop(m[1]), from, to };
     }
 
     return { type: 'UNKNOWN', rawText: text };
@@ -234,6 +251,7 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
             const dateStr = String(d[2] || '').trim();
             const parsedDate = parseDateFlexible(dateStr);
             const ts = parsedDate?.startMs || 0;
+            const normalizedDateStr = parsedDate?.label || dateStr;
             const p = String(d[3] || '').trim();
             let maDa = String(d[8] || '').trim();
             let tenDa = String(d[9] || '').trim();
@@ -263,7 +281,7 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
 
             if (type === 'NHẬP' && !isTransfer && ts > 0) {
                 if (!itemFirstImport[ma] || ts < itemFirstImport[ma].dateNum) {
-                    itemFirstImport[ma] = { dateNum: ts, dateStr };
+                    itemFirstImport[ma] = { dateNum: ts, dateStr: normalizedDateStr };
                 }
             }
 
@@ -271,7 +289,7 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
                 type,
                 order: idx,
                 ts,
-                dateStr,
+                dateStr: normalizedDateStr,
                 p,
                 ma,
                 ten: String(d[5] || '').trim() || mvtDict[ma]?.ten || '',
@@ -401,7 +419,7 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
         inventory,
         mvtList,
         logs,
-        updatedAt: new Date().toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' }),
+        updatedAt: formatNowVN(),
     };
 }
 
@@ -441,6 +459,35 @@ function groupByUnit(rows, valueKey = 'ton') {
     }));
 }
 
+function groupBalanceByUnit(nhapRows, xuatRows) {
+    const map = new Map();
+    const addRows = (rows, sign) => {
+        for (const r of rows) {
+            const rawUnit = String(r.dvt || 'CHƯA RÕ ĐVT').trim() || 'CHƯA RÕ ĐVT';
+            const key = rawUnit.toUpperCase();
+            const prev = map.get(key) || { label: rawUnit, total: 0 };
+            prev.total += sign * (Number(r.sl) || 0);
+            map.set(key, prev);
+        }
+    };
+    addRows(nhapRows, 1);
+    addRows(xuatRows, -1);
+    return Array.from(map.values()).map((v) => ({
+        unit: v.label,
+        total: round3(v.total),
+    }));
+}
+
+function formatTotalsList(totals) {
+    if (!totals.length) return '0';
+    const sumAll = round3(totals.reduce((acc, item) => acc + (Number(item.total) || 0), 0));
+    const sumStr = sumAll.toLocaleString('vi-VN', { maximumFractionDigits: 3 });
+    const breakdown = totals
+        .map((t) => `${t.total.toLocaleString('vi-VN', { maximumFractionDigits: 3 })} ${t.unit}`)
+        .join(', ');
+    return `${sumStr} (trong đó ${breakdown})`;
+}
+
 function formatUnitTotals(totals) {
     if (!totals.length) return '0';
     return totals
@@ -449,16 +496,11 @@ function formatUnitTotals(totals) {
 }
 
 function formatSummaryWithBreakdown(rows, valueKey = 'sl') {
-    const totals = groupByUnit(rows, valueKey);
-    if (!totals.length) return '0';
+    return formatTotalsList(groupByUnit(rows, valueKey));
+}
 
-    const sumAll = round3(totals.reduce((acc, item) => acc + (Number(item.total) || 0), 0));
-    const sumStr = sumAll.toLocaleString('vi-VN', { maximumFractionDigits: 3 });
-    const breakdown = totals
-        .map((t) => `${t.total.toLocaleString('vi-VN', { maximumFractionDigits: 3 })} ${t.unit}`)
-        .join(', ');
-
-    return `${sumStr} (trong đó ${breakdown})`;
+function formatBalanceWithBreakdown(nhapRows, xuatRows) {
+    return formatTotalsList(groupBalanceByUnit(nhapRows, xuatRows));
 }
 
 function truncateLines(lines, maxChars = 1800) {
@@ -491,7 +533,7 @@ function handleCommand(cmd, store) {
         return truncateLines([
             `TON ${cmd.code} — ${rows[0].ten || ''}`,
             `Tổng theo ĐVT: ${formatUnitTotals(groupByUnit(rows, 'ton'))}`,
-            ...rows.map((r) => `- ${r.kho} | VT: ${r.vt} | ${round3(r.ton).toLocaleString('vi-VN', { maximumFractionDigits: 3 })} ${r.dvt || ''} | ${r.ageDays}d`),
+            ...rows.map((r) => `- ${r.kho} | VT: ${r.vt} | ${round3(r.ton).toLocaleString('vi-VN', { maximumFractionDigits: 3 })} ${r.dvt || ''} | ${r.ageDays}d (nhập: ${r.oldestDate})`),
             `Cập nhật: ${updatedAt}`,
         ]);
     }
@@ -508,6 +550,7 @@ function handleCommand(cmd, store) {
             `TONDA ${cmd.project} (${rows.length} dòng, ẩn chuyển kho)`,
             `Tổng nhập: ${formatSummaryWithBreakdown(nhapRows, 'sl')}`,
             `Tổng xuất: ${formatSummaryWithBreakdown(xuatRows, 'sl')}`,
+            `Tổng tồn: ${formatBalanceWithBreakdown(nhapRows, xuatRows)}`,
             `Cập nhật: ${updatedAt}`,
         ].join('\n');
     }
@@ -560,42 +603,28 @@ function handleCommand(cmd, store) {
         ]);
     }
 
-    if (cmd.type === 'BC_ALL' || cmd.type === 'BC_XUONG') {
+    if (cmd.type === 'BC_ALL' || cmd.type === 'BCX') {
+        const workshopQ = cmd.type === 'BCX' ? String(cmd.workshop || '').trim().toLowerCase() : '';
         const rows = nonTransferLogs.filter((l) => {
-            if (l.ts < cmd.from.startMs || l.ts > cmd.to.endMs) return false;
-            if (cmd.type === 'BC_XUONG' && !l.ncc_xuong.toLowerCase().includes(cmd.workshop.toLowerCase())) return false;
+            if (!l.ts || l.ts < cmd.from.startMs || l.ts > cmd.to.endMs) return false;
+            if (cmd.type === 'BCX' && !String(l.ncc_xuong || '').toLowerCase().includes(workshopQ)) return false;
             return true;
         });
-        const title = cmd.type === 'BC_ALL'
-            ? `BC ALL (${cmd.from.label} - ${cmd.to.label})`
-            : `BC XUONG ${cmd.workshop} (${cmd.from.label} - ${cmd.to.label})`;
+
+        const title =
+            cmd.type === 'BC_ALL'
+                ? `BC ALL (${cmd.from.label} đến ${cmd.to.label})`
+                : `BCX ${cmd.workshop} (${cmd.from.label} đến ${cmd.to.label})`;
+
         const nhapRows = rows.filter((l) => l.type === 'NHẬP');
         const xuatRows = rows.filter((l) => l.type !== 'NHẬP');
+
         return [
             title,
             `Số dòng: ${rows.length} (ẩn chuyển kho)`,
             `Tổng nhập: ${formatSummaryWithBreakdown(nhapRows, 'sl')}`,
             `Tổng xuất: ${formatSummaryWithBreakdown(xuatRows, 'sl')}`,
-            `Cập nhật: ${updatedAt}`,
-        ].join('\n');
-    }
-
-    if (cmd.type === 'BCT') {
-        const [mPart, yPart] = cmd.monthRaw.split('/');
-        const monthNum = Number(mPart);
-        const yearNum = yPart ? Number(yPart) : new Date().getFullYear();
-        const rows = nonTransferLogs.filter((l) => {
-            if (!l.ts) return false;
-            const d = new Date(l.ts);
-            return d.getMonth() + 1 === monthNum && d.getFullYear() === yearNum &&
-                l.ncc_xuong.toLowerCase().includes(cmd.workshop.toLowerCase());
-        });
-        const nhapRows = rows.filter((l) => l.type === 'NHẬP');
-        const xuatRows = rows.filter((l) => l.type !== 'NHẬP');
-        return [
-            `BCT ${monthNum}/${yearNum} — ${cmd.workshop} (ẩn chuyển kho)`,
-            `Tổng nhập: ${formatSummaryWithBreakdown(nhapRows, 'sl')}`,
-            `Tổng xuất: ${formatSummaryWithBreakdown(xuatRows, 'sl')}`,
+            `Tổng tồn: ${formatBalanceWithBreakdown(nhapRows, xuatRows)}`,
             `Cập nhật: ${updatedAt}`,
         ].join('\n');
     }
