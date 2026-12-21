@@ -8,10 +8,8 @@ let cachedStore = null;
 let cachedAt = 0;
 
 const WORKSHOP_ALIASES = {
-    TH2: 'TỔ HÀN 2 LA4',
-    TH3: 'TỔ HÀN 3 LA4',
-    TP2: 'TỔ HÀN 2 LA4',
-    TP3: 'TỔ HÀN 3 LA4',
+    "TP2-LA5": 'THÀNH PHẨM 2 LA5',
+    "TP3-LA5": 'THÀNH PHẨM 3 LA5',
 };
 
 const GREETINGS = new Set([
@@ -22,8 +20,8 @@ const HELP_TEXT = [
     'Xin chào! Tôi là Bot tra cứu kho sơn DDC.',
     'Gửi lệnh để xem nhanh số liệu:',
     '- TON <mã VT> : Tồn kho theo mã (VD: TON 11000307)',
-    '- TONDA <mã DA> : Nhập/xuất/tồn theo dự án (VD: TONDA LA4)',
-    '- BCT <tháng> <xưởng> : Báo cáo tháng (VD: BCT 12 TH2)',
+    '- TONDA <mã DA> : Nhập/xuất/tồn theo dự án (VD: TONDA 10625-031)',
+    '- BCT <tháng> <xưởng> : Báo cáo tháng (VD: BCT 12 TP2-LA5)',
     '- BC ALL FROM <từ> TO <đến> : Báo cáo toàn bộ',
     '- BC XUONG <xưởng> FROM <từ> TO <đến> : Báo cáo theo xưởng',
     '- TIM <từ khóa> : Tìm mã/tên sơn',
