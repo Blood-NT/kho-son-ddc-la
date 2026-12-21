@@ -22,13 +22,13 @@ const HELP_TEXT = [
     'Xin chào! Tôi là Bot tra cứu kho sơn DDC.',
     'Gửi lệnh để xem nhanh số liệu:',
     '- TON <mã VT> : Tồn kho theo mã (VD: TON 11000307)',
-    '- TONDA <mã DA> : Tồn/nhập-xuất theo dự án (VD: TONDA LA4)',
+    '- TONDA <mã DA> : Nhập/xuất/tồn theo dự án (VD: TONDA LA4)',
     '- BCT <tháng> <xưởng> : Báo cáo tháng (VD: BCT 12 TH2)',
     '- BC ALL FROM <từ> TO <đến> : Báo cáo toàn bộ',
     '- BC XUONG <xưởng> FROM <từ> TO <đến> : Báo cáo theo xưởng',
     '- TIM <từ khóa> : Tìm mã/tên sơn',
     '- TRACUU <mã/tên> : Quy cách & đóng gói sơn (VD: TRACUU 11000307)',
-    '- KHU <vị trí> : Xem hàng theo vị trí/kho (VD: KHU A1)',
+    '- KHU <vị trí/kho> : Xem hàng theo vị trí hoặc kho (VD: KHU A1)',
     '- SYNC : Mốc đồng bộ dữ liệu gần nhất',
     '- HELP : Xem lại hướng dẫn này',
 ].join('\n');
@@ -59,10 +59,29 @@ function normalizeWorkshop(raw = '') {
 function parseQuantityServer(val) {
     if (typeof val === 'number') return Number.isFinite(val) ? Math.abs(val) : 0;
     if (val === null || val === undefined) return 0;
-    const s = String(val).trim();
+    let s = String(val).trim().replace(/\s+/g, '');
     if (!s) return 0;
-    const norm = s.includes(',') && !s.includes('.') ? s.replace(',', '.') : s.replace(/,/g, '');
-    const n = Number(norm.replace(/[^0-9.-]/g, ''));
+
+    const hasDot = s.includes('.');
+    const hasComma = s.includes(',');
+
+    if (hasDot && hasComma) {
+        if (s.lastIndexOf(',') > s.lastIndexOf('.')) {
+            s = s.replace(/\./g, '').replace(',', '.');
+        } else {
+            s = s.replace(/,/g, '');
+        }
+    } else if (hasComma) {
+        const parts = s.split(',');
+        s = parts.length === 2 && parts[1].length !== 3 ? s.replace(',', '.') : s.replace(/,/g, '');
+    } else if (hasDot) {
+        const parts = s.split('.');
+        if (parts.length > 2 || (parts.length === 2 && parts[1].length === 3)) {
+            s = s.replace(/\./g, '');
+        }
+    }
+
+    const n = Number(s.replace(/[^0-9.-]/g, ''));
     return Number.isFinite(n) ? Math.abs(n) : 0;
 }
 
@@ -78,6 +97,10 @@ function parseDateFlexible(raw = '') {
         y = Number(match[1]);
         m = Number(match[2]);
         d = Number(match[3]);
+    } else if ((match = s.match(/^(\d{1,2})-(\d{1,2})-(\d{4})$/))) {
+        d = Number(match[1]);
+        m = Number(match[2]);
+        y = Number(match[3]);
     } else {
         return null;
     }
@@ -97,6 +120,10 @@ function formatTsDDMMYYYY(ts) {
     const d = new Date(ts);
     if (Number.isNaN(d.getTime())) return 'N/A';
     return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
+}
+
+function round3(n) {
+    return Math.round((Number(n) || 0) * 1000) / 1000;
 }
 
 export function parseCommand(rawText = '') {
@@ -157,15 +184,20 @@ async function fetchCsvRows(url) {
 }
 
 function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
-    const masterDuAn = {};
+    // 1. MASTER DỰ ÁN (2 chiều giống dataService.js)
+    const duanUpper = {};
+    const duanByTenUpper = {};
     if (dataRows.length > 1) {
         for (const r of dataRows.slice(1)) {
-            if (r && r[0] && String(r[0]).trim()) {
-                masterDuAn[String(r[0]).trim().toUpperCase()] = r[1] ? String(r[1]).trim() : '';
-            }
+            if (!r || !r[0] || !String(r[0]).trim()) continue;
+            const maDa = String(r[0]).trim();
+            const tenDa = r[1] ? String(r[1]).trim() : '';
+            duanUpper[maDa.toUpperCase()] = tenDa;
+            if (tenDa) duanByTenUpper[tenDa.toUpperCase()] = maDa;
         }
     }
 
+    // 2. MVT MỚI
     const mvtDict = {};
     const mvtList = [];
     if (mvtRows.length > 1) {
@@ -193,21 +225,38 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
         }
     }
 
+    // 3. GOM GIAO DỊCH NHẬP - XUẤT
+    const itemFirstImport = {};
     const txList = [];
+
     const pushTx = (rows, type) => {
         rows.slice(1).forEach((d, idx) => {
             if (!d) return;
             const ma = String(d[4] || '').trim().toUpperCase();
             if (!ma) return;
+            const sl = parseQuantityServer(d[7]);
             const dateStr = String(d[2] || '').trim();
             const parsedDate = parseDateFlexible(dateStr);
+            const ts = parsedDate?.startMs || 0;
             const p = String(d[3] || '').trim();
-            const maDa = String(d[8] || '').trim();
-            const tenDa = String(d[9] || '').trim() || masterDuAn[maDa.toUpperCase()] || '';
+            let maDa = String(d[8] || '').trim();
+            let tenDa = String(d[9] || '').trim();
             const ncc_xuong = String(d[10] || '').trim();
             const kho = String(d[11] || 'Chưa rõ').trim().toUpperCase() || 'CHƯA RÕ';
             const note = String(d[12] || '').trim();
             const vt = String(d[13] || 'N/A').trim().toUpperCase() || 'N/A';
+
+            const uMa = maDa.toUpperCase();
+            const uTen = tenDa.toUpperCase();
+            if (!tenDa && uMa && duanUpper[uMa]) {
+                tenDa = duanUpper[uMa];
+            } else if (!maDa && uTen && duanByTenUpper[uTen]) {
+                maDa = duanByTenUpper[uTen];
+            } else if (uMa && !duanUpper[uMa] && duanByTenUpper[uMa]) {
+                if (!tenDa) tenDa = maDa;
+                maDa = duanByTenUpper[uMa];
+            }
+
             const isTransfer =
                 p.toUpperCase().startsWith('DC') ||
                 maDa.toUpperCase() === 'CHUYENKHO' ||
@@ -216,21 +265,28 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
                 ncc_xuong.toLowerCase().includes('điều chuyển') ||
                 note.toLowerCase().includes('chuyển từ');
 
+            if (type === 'NHẬP' && !isTransfer && ts > 0) {
+                if (!itemFirstImport[ma] || ts < itemFirstImport[ma].dateNum) {
+                    itemFirstImport[ma] = { dateNum: ts, dateStr };
+                }
+            }
+
             txList.push({
                 type,
                 order: idx,
-                ts: parsedDate?.startMs || 0,
+                ts,
                 dateStr,
                 p,
                 ma,
                 ten: String(d[5] || '').trim() || mvtDict[ma]?.ten || '',
                 dvt: String(d[6] || '').trim() || mvtDict[ma]?.dvt || '',
-                sl: parseQuantityServer(d[7]),
+                sl,
                 da: maDa,
                 tenda: tenDa,
                 ncc_xuong,
                 kho,
                 vt,
+                note,
                 isTransfer,
             });
         });
@@ -238,10 +294,20 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
 
     pushTx(nhapRows, 'NHẬP');
     pushTx(xuatRows, 'XUẤT');
-    txList.sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.order - b.order));
 
+    txList.sort((a, b) => {
+        if (a.ts !== b.ts) return a.ts - b.ts;
+        if (a.isTransfer && b.isTransfer) {
+            if (a.type === 'XUẤT' && b.type === 'NHẬP') return -1;
+            if (a.type === 'NHẬP' && b.type === 'XUẤT') return 1;
+        }
+        return a.order - b.order;
+    });
+
+    // 4. TÍNH TỒN KHO & TUỔI TỒN FIFO KÈM TRANSFER POOL
     const invMap = new Map();
     const batchesMap = new Map();
+    const transferPool = {};
     const logs = [];
 
     for (const tx of txList) {
@@ -260,25 +326,74 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
         const batches = batchesMap.get(key);
         if (tx.type === 'NHẬP') {
             row.nhap += tx.sl;
-            batches.push({ dateNum: tx.ts, dateStr: tx.dateStr, sl: tx.sl });
+            if (tx.isTransfer) {
+                const transferKey = `${tx.ma}|${tx.p}`;
+                const pool = transferPool[transferKey] || transferPool[tx.p];
+                let needed = tx.sl;
+
+                if (pool && pool.length > 0) {
+                    while (pool.length > 0 && needed > 0) {
+                        const slice = pool[0];
+                        if (slice.sl <= needed) {
+                            batches.push({ dateNum: slice.dateNum, dateStr: slice.dateStr, sl: slice.sl });
+                            needed -= slice.sl;
+                            pool.shift();
+                        } else {
+                            batches.push({ dateNum: slice.dateNum, dateStr: slice.dateStr, sl: needed });
+                            slice.sl -= needed;
+                            needed = 0;
+                        }
+                    }
+                }
+                if (needed > 0) {
+                    const fb = itemFirstImport[tx.ma] || { dateNum: tx.ts, dateStr: tx.dateStr };
+                    batches.push({ dateNum: fb.dateNum, dateStr: fb.dateStr, sl: needed });
+                }
+            } else {
+                batches.push({ dateNum: tx.ts, dateStr: tx.dateStr, sl: tx.sl });
+            }
         } else {
             row.xuat += tx.sl;
-            let left = tx.sl;
-            while (batches.length > 0 && left > 0) {
-                if (batches[0].sl <= left) {
-                    left -= batches[0].sl;
+            let deductLeft = tx.sl;
+            const transferredSlices = [];
+
+            if (batches.length > 1 && batches[0].dateNum > batches[batches.length - 1].dateNum) {
+                batches.sort((a, b) => a.dateNum - b.dateNum);
+            }
+
+            while (batches.length > 0 && deductLeft > 0) {
+                const b = batches[0];
+                if (b.sl <= deductLeft) {
+                    transferredSlices.push({ dateNum: b.dateNum, dateStr: b.dateStr, sl: b.sl });
+                    deductLeft -= b.sl;
                     batches.shift();
                 } else {
-                    batches[0].sl -= left;
-                    left = 0;
+                    transferredSlices.push({ dateNum: b.dateNum, dateStr: b.dateStr, sl: deductLeft });
+                    b.sl -= deductLeft;
+                    deductLeft = 0;
                 }
+            }
+
+            if (deductLeft > 0) {
+                const fb = itemFirstImport[tx.ma] || { dateNum: tx.ts, dateStr: tx.dateStr };
+                transferredSlices.push({ dateNum: fb.dateNum, dateStr: fb.dateStr, sl: deductLeft });
+            }
+
+            if (tx.isTransfer) {
+                const transferKey = `${tx.ma}|${tx.p}`;
+                if (!transferPool[transferKey]) transferPool[transferKey] = [];
+                transferPool[transferKey].push(...transferredSlices);
+                if (!transferPool[tx.p]) transferPool[tx.p] = [];
+                transferPool[tx.p].push(...transferredSlices);
             }
         }
     }
 
     const nowTime = Date.now();
     const inventory = Array.from(invMap.values()).map((i) => {
-        i.ton = Math.round((i.nhap - i.xuat) * 1000) / 1000;
+        i.nhap = round3(i.nhap);
+        i.xuat = round3(i.xuat);
+        i.ton = round3(i.nhap - i.xuat);
         const batches = (batchesMap.get(`${i.ma}|${i.kho}|${i.vt}`) || []).sort((a, b) => a.dateNum - b.dateNum);
         const oldest = i.ton > 0 && batches[0] ? batches[0] : null;
         const ageDays = oldest && oldest.dateNum > 0
@@ -319,18 +434,23 @@ async function fetchWarehouseStore(force = false) {
 function groupByUnit(rows, valueKey = 'ton') {
     const map = new Map();
     for (const r of rows) {
-        const unit = (r.dvt || 'CHƯA RÕ ĐVT').trim() || 'CHƯA RÕ ĐVT';
-        map.set(unit, (map.get(unit) || 0) + (Number(r[valueKey]) || 0));
+        const rawUnit = String(r.dvt || 'CHƯA RÕ ĐVT').trim() || 'CHƯA RÕ ĐVT';
+        const key = rawUnit.toUpperCase();
+        const prev = map.get(key) || { label: rawUnit, total: 0 };
+        prev.total += Number(r[valueKey]) || 0;
+        map.set(key, prev);
     }
-    return Array.from(map.entries()).map(([unit, total]) => ({
-        unit,
-        total: Math.round(total * 1000) / 1000,
+    return Array.from(map.values()).map((v) => ({
+        unit: v.label,
+        total: round3(v.total),
     }));
 }
 
 function formatUnitTotals(totals) {
     if (!totals.length) return '0';
-    return totals.map((t) => `${t.total.toLocaleString('vi-VN')} ${t.unit}`).join(' | ');
+    return totals
+        .map((t) => `${t.total.toLocaleString('vi-VN', { maximumFractionDigits: 3 })} ${t.unit}`)
+        .join(' | ');
 }
 
 function truncateLines(lines, maxChars = 1800) {
@@ -350,6 +470,8 @@ function truncateLines(lines, maxChars = 1800) {
 
 function handleCommand(cmd, store) {
     const { inventory = [], mvtList = [], logs = [], updatedAt = 'Chưa rõ' } = store;
+    // Mặc định ẩn giao dịch điều chuyển kho giống TabReport.jsx
+    const nonTransferLogs = logs.filter((l) => !l.isTransfer);
 
     if (cmd.type === 'GREETING') return HELP_TEXT;
     if (cmd.type === 'SYNC') return `Mốc đồng bộ gần nhất: ${updatedAt}`;
@@ -362,17 +484,19 @@ function handleCommand(cmd, store) {
         return truncateLines([
             `TON ${cmd.code} — ${rows[0].ten || ''}`,
             `Tổng theo ĐVT: ${formatUnitTotals(groupByUnit(rows, 'ton'))}`,
-            ...rows.map((r) => `- ${r.kho} | VT: ${r.vt} | ${Number(r.ton).toLocaleString('vi-VN')} ${r.dvt || ''} | ${r.ageDays}d`),
+            ...rows.map((r) => `- ${r.kho} | VT: ${r.vt} | ${round3(r.ton).toLocaleString('vi-VN', { maximumFractionDigits: 3 })} ${r.dvt || ''} | ${r.ageDays}d`),
             `Cập nhật: ${updatedAt}`,
         ]);
     }
 
     if (cmd.type === 'TONDA') {
         const q = cmd.project.toLowerCase();
-        const rows = logs.filter((l) => (l.da || '').toLowerCase().includes(q) || (l.tenda || '').toLowerCase().includes(q));
+        const rows = nonTransferLogs.filter(
+            (l) => (l.da || '').toLowerCase().includes(q) || (l.tenda || '').toLowerCase().includes(q)
+        );
         if (!rows.length) return `Không tìm thấy giao dịch cho dự án "${cmd.project}".`;
         return [
-            `TONDA ${cmd.project} (${rows.length} dòng)`,
+            `TONDA ${cmd.project} (${rows.length} dòng, ẩn chuyển kho)`,
             `Nhập theo ĐVT: ${formatUnitTotals(groupByUnit(rows.filter((l) => l.type === 'NHẬP'), 'sl'))}`,
             `Xuất theo ĐVT: ${formatUnitTotals(groupByUnit(rows.filter((l) => l.type !== 'NHẬP'), 'sl'))}`,
             `Cập nhật: ${updatedAt}`,
@@ -380,12 +504,15 @@ function handleCommand(cmd, store) {
     }
 
     if (cmd.type === 'KHU') {
-        const rows = inventory.filter((i) => Number(i.ton) > 0 && (i.vt === cmd.zone || i.kho.includes(cmd.zone)));
+        const isExactVt = inventory.some((i) => Number(i.ton) > 0 && i.vt === cmd.zone);
+        const rows = inventory.filter((i) =>
+            Number(i.ton) > 0 && (isExactVt ? i.vt === cmd.zone : i.kho.includes(cmd.zone))
+        );
         if (!rows.length) return `Khu/vị trí ${cmd.zone} hiện không có tồn kho.`;
         return truncateLines([
             `KHU ${cmd.zone} (${rows.length} dòng)`,
             `Tổng theo ĐVT: ${formatUnitTotals(groupByUnit(rows, 'ton'))}`,
-            ...rows.map((r) => `- ${r.ma} | ${r.kho} | ${Number(r.ton).toLocaleString('vi-VN')} ${r.dvt || ''}`),
+            ...rows.map((r) => `- ${r.ma} | ${r.kho} | VT: ${r.vt} | ${round3(r.ton).toLocaleString('vi-VN', { maximumFractionDigits: 3 })} ${r.dvt || ''}`),
             `Cập nhật: ${updatedAt}`,
         ]);
     }
@@ -404,11 +531,7 @@ function handleCommand(cmd, store) {
         const q = cmd.query.toLowerCase();
         const matches = mvtList
             .filter((m) => m.ma.toLowerCase().includes(q) || m.ten.toLowerCase().includes(q))
-            .sort((a, b) => {
-                const aExact = a.ma === cmd.query ? 0 : 1;
-                const bExact = b.ma === cmd.query ? 0 : 1;
-                return aExact - bExact;
-            });
+            .sort((a, b) => (a.ma === cmd.query ? 0 : 1) - (b.ma === cmd.query ? 0 : 1));
 
         if (!matches.length) {
             return `Không tìm thấy quy cách đóng gói cho "${cmd.query}" (cập nhật: ${updatedAt}).`;
@@ -429,7 +552,7 @@ function handleCommand(cmd, store) {
     }
 
     if (cmd.type === 'BC_ALL' || cmd.type === 'BC_XUONG') {
-        const rows = logs.filter((l) => {
+        const rows = nonTransferLogs.filter((l) => {
             if (l.ts < cmd.from.startMs || l.ts > cmd.to.endMs) return false;
             if (cmd.type === 'BC_XUONG' && !l.ncc_xuong.toLowerCase().includes(cmd.workshop.toLowerCase())) return false;
             return true;
@@ -439,7 +562,7 @@ function handleCommand(cmd, store) {
             : `BC XUONG ${cmd.workshop} (${cmd.from.label} - ${cmd.to.label})`;
         return [
             title,
-            `Số dòng: ${rows.length}`,
+            `Số dòng: ${rows.length} (ẩn chuyển kho)`,
             `Tổng nhập theo ĐVT: ${formatUnitTotals(groupByUnit(rows.filter((l) => l.type === 'NHẬP'), 'sl'))}`,
             `Tổng xuất theo ĐVT: ${formatUnitTotals(groupByUnit(rows.filter((l) => l.type !== 'NHẬP'), 'sl'))}`,
             `Cập nhật: ${updatedAt}`,
@@ -450,14 +573,14 @@ function handleCommand(cmd, store) {
         const [mPart, yPart] = cmd.monthRaw.split('/');
         const monthNum = Number(mPart);
         const yearNum = yPart ? Number(yPart) : new Date().getFullYear();
-        const rows = logs.filter((l) => {
+        const rows = nonTransferLogs.filter((l) => {
             if (!l.ts) return false;
             const d = new Date(l.ts);
             return d.getMonth() + 1 === monthNum && d.getFullYear() === yearNum &&
                 l.ncc_xuong.toLowerCase().includes(cmd.workshop.toLowerCase());
         });
         return [
-            `BCT ${monthNum}/${yearNum} — ${cmd.workshop}`,
+            `BCT ${monthNum}/${yearNum} — ${cmd.workshop} (ẩn chuyển kho)`,
             `Nhập theo ĐVT: ${formatUnitTotals(groupByUnit(rows.filter((l) => l.type === 'NHẬP'), 'sl'))}`,
             `Xuất theo ĐVT: ${formatUnitTotals(groupByUnit(rows.filter((l) => l.type !== 'NHẬP'), 'sl'))}`,
             `Cập nhật: ${updatedAt}`,
@@ -470,7 +593,6 @@ function handleCommand(cmd, store) {
 async function sendZaloMessage(chatId, text) {
     const token = process.env.ZALO_BOT_TOKEN;
     if (!token) throw new Error('Missing ZALO_BOT_TOKEN');
-    // Kiểm tra lại endpoint/payload nếu tài liệu Zalo Bot Platform dùng tên trường khác
     const res = await fetch(`https://bot-api.zaloplatforms.com/bot${token}/sendMessage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
