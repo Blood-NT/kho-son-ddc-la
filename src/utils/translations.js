@@ -2,6 +2,7 @@ export const TRANSLATIONS = {
   vi: {
     'TÌM KIẾM SƠN': 'TÌM KIẾM SƠN',
     'TRA CỨU SƠN': 'TRA CỨU SƠN',
+    'TÀI LIỆU MSDS': 'TÀI LIỆU MSDS',
     'TỔNG QUAN KHO': 'TỔNG QUAN KHO',
     'BÁO CÁO': 'BÁO CÁO',
     'LAYOUT KHO': 'LAYOUT KHO',
@@ -42,10 +43,14 @@ export const TRANSLATIONS = {
     'NCC/Xưởng': 'NCC/Xưởng',
     'Dự án': 'Dự án',
     'Xóa Bộ Lọc': 'Xóa Bộ Lọc',
+    'MSDS': 'MSDS',
+    'Xem MSDS': 'Xem MSDS',
+    'Chưa có': 'Chưa có',
   },
   en: {
     'TÌM KIẾM SƠN': 'SEARCH PAINT',
     'TRA CỨU SƠN': 'PAINT LOOKUP',
+    'TÀI LIỆU MSDS': 'MSDS LIBRARY',
     'TỔNG QUAN KHO': 'OVERVIEW',
     'BÁO CÁO': 'REPORTS',
     'LAYOUT KHO': 'WAREHOUSE LAYOUT',
@@ -86,10 +91,14 @@ export const TRANSLATIONS = {
     'NCC/Xưởng': 'Supplier/Shop',
     'Dự án': 'Project',
     'Xóa Bộ Lọc': 'Clear Filters',
+    'MSDS': 'MSDS',
+    'Xem MSDS': 'View MSDS',
+    'Chưa có': 'N/A',
   },
   ja: {
     'TÌM KIẾM SƠN': '塗料検索',
     'TRA CỨU SƠN': '塗料情報',
+    'TÀI LIỆU MSDS': 'MSDS資料',
     'TỔNG QUAN KHO': '倉庫概要',
     'BÁO CÁO': 'レポート',
     'LAYOUT KHO': '倉庫レイアウト',
@@ -130,6 +139,9 @@ export const TRANSLATIONS = {
     'NCC/Xưởng': '仕入先/工場',
     'Dự án': '案件',
     'Xóa Bộ Lọc': 'フィルタ解除',
+    'MSDS': 'MSDS',
+    'Xem MSDS': 'MSDS表示',
+    'Chưa có': '未登録',
   },
 };
 

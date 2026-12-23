@@ -2,6 +2,7 @@ import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'rea
 import { useWarehouse } from '../../context/WarehouseContext';
 import { formatNum, getInitialSortAsc, sortArrayByKey } from '../../utils/helpers';
 import AgeBadge from '../common/AgeBadge';
+import MsdsButton from '../common/MsdsButton';
 import SortTh from '../common/SortTh';
 
 const Warehouse3DView = lazy(() => import('../three/Warehouse3DView'));
@@ -377,6 +378,7 @@ export default function TabLayout() {
                   >
                     <div className="flex justify-between items-start gap-2">
                       <div className="font-bold text-yellow-100 text-sm tracking-wide">{item.ma}</div>
+                      <MsdsButton ma={item.ma} ten={item.ten} compact />
                     </div>
                     <div className="text-xs text-red-200 mt-1 line-clamp-2 leading-tight">{item.ten}</div>
                     <div className="text-yellow-400 font-black mt-2 text-sm border-t border-red-700/80 pt-1.5 flex justify-between items-center">

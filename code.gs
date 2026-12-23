@@ -1,7 +1,6 @@
 const ADMIN_EMAIL = 'sonnt@daidung.vn'; // Email Super Admin mặc định
 const SS_ID = '1VT4cdLrw9iOJPXwBtOMFGnD5w0JdWINLi2BdqcPBF3s';
-// (Tùy chọn) Điền mã Google OAuth 2.0 Client ID (.apps.googleusercontent.com) để kiểm tra khớp trường `aud` nghiêm ngặt
-const GOOGLE_CLIENT_ID = '';
+const MSDS_FOLDER_ID = '1EVcrmQgQkKokpSr71Toqr8WCikkQM2FW'; // Thư mục Google Drive lưu file MSDS
 
 // --- HÀM LẤY DANH SÁCH PHÂN QUYỀN TỪ SHEET 'PHÂN QUYỀN' (CÓ CACHE) ---
 function getPermissionsData(optSs) {
@@ -36,7 +35,7 @@ function getPermissionsData(optSs) {
         let note = (values[i][3] || '').toString().trim();
         if (email) {
             users.push({ email: email, name: name, role: role, note: note });
-            if (role === 'ADMIN' || role === 'QUẢN LÝ') {
+            if (role === 'ADMIN') {
                 adminEmails.push(email);
             }
         }
@@ -100,13 +99,207 @@ function clearBigCache(cache, key) {
     } catch (e) { }
 }
 
-function doGet(e) {
-    if (e && e.parameter && e.parameter.action === 'getData') {
-        const res = getDataFromServer(null, null, (e.parameter.userEmail || '').toLowerCase().trim(), e.parameter.force === 'true');
-        return ContentService.createTextOutput(JSON.stringify(res)).setMimeType(ContentService.MimeType.JSON);
+// --- PHÂN TÍCH TÊN FILE MSDS THEO CẤU TRÚC "MVT-PARTA/B-VI/EN" ---
+function parseMsdsFileEntry(rawName, fileId, fileUrl, parentFolderName) {
+    if (!rawName) return null;
+    // Bỏ đuôi file (.pdf, .docx...) và hậu tố bản sao Google Drive như (1), (2)
+    let cleanBase = rawName
+        .replace(/\.[^/.]+$/, '')
+        .replace(/\(\d+\)\s*$/, '')
+        .trim()
+        .toUpperCase();
+    if (!cleanBase) return null;
+
+    // Tách theo dấu gạch ngang hoặc gạch dưới; nếu không có thì tách theo khoảng trắng
+    let rawSegments = cleanBase.split(/[-_]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+    if (rawSegments.length === 1 && /\s+/.test(rawSegments[0])) {
+        rawSegments = rawSegments[0].split(/\s+/).filter(Boolean);
     }
-    if (e && e.parameter && e.parameter.action === 'ping') {
-        return ContentService.createTextOutput(JSON.stringify({ status: 'success', message: 'DDC-LA API Ready' })).setMimeType(ContentService.MimeType.JSON);
+
+    // Bỏ tiền tố MSDS / SDS ở đầu nếu người dùng đặt tên kiểu "MSDS-11000301-PARTA-VI"
+    if (rawSegments.length > 1 && (rawSegments[0] === 'MSDS' || rawSegments[0] === 'SDS')) {
+        rawSegments.shift();
+    }
+
+    let part = '';
+    let lang = '';
+
+    const matchLangToken = function (tok) {
+        if (tok === 'VI' || tok === 'VN' || tok === 'VIE' || tok === 'TV' || tok === 'TIENG VIET' || tok === 'TIẾNG VIỆT') return 'VI';
+        if (tok === 'EN' || tok === 'ENG' || tok === 'ENGLISH' || tok === 'TA' || tok === 'TIENG ANH' || tok === 'TIẾNG ANH') return 'EN';
+        return '';
+    };
+
+    const matchPartToken = function (tok) {
+        if (tok === 'PARTA' || tok === 'PART A' || tok === 'COMPA' || tok === 'COMP A' || tok === 'PHAN A' || tok === 'PHẦN A' || tok === 'PA' || tok === 'A') return 'PART A';
+        if (tok === 'PARTB' || tok === 'PART B' || tok === 'COMPB' || tok === 'COMP B' || tok === 'PHAN B' || tok === 'PHẦN B' || tok === 'PB' || tok === 'B') return 'PART B';
+        if (tok === 'PARTC' || tok === 'PART C' || tok === 'COMPC' || tok === 'COMP C' || tok === 'PHAN C' || tok === 'PHẦN C' || tok === 'PC' || tok === 'C') return 'PART C';
+        return '';
+    };
+
+    // Bóc tách các hậu tố PART / NGÔN NGỮ từ phải sang trái để bảo toàn trọn vẹn Mã VT (kể cả Mã VT có dấu gạch ngang)
+    while (rawSegments.length > 1) {
+        const lastSeg = rawSegments[rawSegments.length - 1];
+        const lMatch = matchLangToken(lastSeg);
+        if (lMatch && !lang) {
+            lang = lMatch;
+            rawSegments.pop();
+            continue;
+        }
+        const pMatch = matchPartToken(lastSeg);
+        if (pMatch && !part) {
+            part = pMatch;
+            rawSegments.pop();
+            continue;
+        }
+        // Trường hợp gộp chung trong 1 cụm như "PARTA VI" hoặc "A EN"
+        const subToks = lastSeg.split(/\s+/).filter(Boolean);
+        if (subToks.length === 2) {
+            const subP = matchPartToken(subToks[0]);
+            const subL = matchLangToken(subToks[1]);
+            if (subP && subL) {
+                if (!part) part = subP;
+                if (!lang) lang = subL;
+                rawSegments.pop();
+                continue;
+            }
+        }
+        if (lastSeg === 'MSDS' || lastSeg === 'SDS') {
+            rawSegments.pop();
+            continue;
+        }
+        break;
+    }
+
+    let ma = rawSegments.join('-').trim();
+    // Nếu đặt file tên "PARTA-VI.pdf" nằm trong thư mục con mang tên Mã VT
+    if ((!ma || matchPartToken(ma) || matchLangToken(ma)) && parentFolderName) {
+        const pMatch = matchPartToken(ma);
+        const lMatch = matchLangToken(ma);
+        if (pMatch && !part) part = pMatch;
+        if (lMatch && !lang) lang = lMatch;
+        ma = parentFolderName.trim().toUpperCase();
+    }
+    if (!ma) return null;
+
+    const previewUrl = fileId ? ('https://drive.google.com/file/d/' + fileId + '/preview') : fileUrl;
+    return {
+        ma: ma,
+        id: fileId || '',
+        name: rawName,
+        url: fileUrl,
+        previewUrl: previewUrl,
+        part: part,
+        lang: lang
+    };
+}
+
+// --- HÀM LẤY DANH SÁCH FILE MSDS TỪ GOOGLE DRIVE (HỖ TRỢ THƯ MỤC CON, CÓ CACHE 10 PHÚT) ---
+let LAST_MSDS_ERROR = '';
+
+// Chạy hàm này 1 lần trong trình soạn thảo Apps Script (nút ▶ Run) để cấp quyền đọc Google Drive, sau đó Deploy -> New version
+function authorizeMsdsAccess() {
+    const folder = DriveApp.getFolderById(MSDS_FOLDER_ID);
+    const dict = getMsdsData(true);
+    let total = 0;
+    Object.keys(dict).forEach(function (k) { total += dict[k].length; });
+    Logger.log('Thư mục: ' + folder.getName() + ' | Số mã VT có MSDS: ' + Object.keys(dict).length + ' | Tổng file: ' + total + ' | Lỗi: ' + (LAST_MSDS_ERROR || 'không'));
+}
+
+function getMsdsData(forceRefresh) {
+    const cache = CacheService.getScriptCache();
+    LAST_MSDS_ERROR = '';
+    if (!forceRefresh) {
+        const cached = getBigCache(cache, 'CACHE_MSDS_DATA_V2');
+        if (cached && Object.keys(cached).length > 0) return cached;
+    }
+
+    let msdsDict = {}; // { "MVT": [ { id, name, url, previewUrl, part, lang } ] }
+    try {
+        const rootFolder = DriveApp.getFolderById(MSDS_FOLDER_ID);
+        const rootId = rootFolder.getId();
+        const folderQueue = [rootFolder];
+        const visitedFolderIds = {};
+        visitedFolderIds[rootId] = true;
+
+        while (folderQueue.length > 0) {
+            const currentFolder = folderQueue.shift();
+            const isRoot = currentFolder.getId() === rootId;
+            const parentFolderName = isRoot ? '' : (currentFolder.getName() || '');
+
+            const files = currentFolder.getFiles();
+            while (files.hasNext()) {
+                const file = files.next();
+                if (file.isTrashed()) continue;
+
+                const parsed = parseMsdsFileEntry(file.getName(), file.getId(), file.getUrl(), parentFolderName);
+                if (!parsed || !parsed.ma) continue;
+
+                if (!msdsDict[parsed.ma]) msdsDict[parsed.ma] = [];
+                msdsDict[parsed.ma].push({
+                    id: parsed.id,
+                    name: parsed.name,
+                    url: parsed.url,
+                    previewUrl: parsed.previewUrl,
+                    part: parsed.part,
+                    lang: parsed.lang
+                });
+            }
+
+            const subFolders = currentFolder.getFolders();
+            while (subFolders.hasNext()) {
+                const sf = subFolders.next();
+                const sfId = sf.getId();
+                if (!sf.isTrashed() && !visitedFolderIds[sfId]) {
+                    visitedFolderIds[sfId] = true;
+                    folderQueue.push(sf);
+                }
+            }
+        }
+
+        // Sắp xếp: Chung -> Part A -> Part B -> Part C; trong mỗi nhóm ưu tiên Tiếng Việt (VI) trước Tiếng Anh (EN)
+        const partRank = function (p) {
+            if (p === 'PART A') return 1;
+            if (p === 'PART B') return 2;
+            if (p === 'PART C') return 3;
+            return 0;
+        };
+        const langRank = function (l) {
+            if (l === 'VI') return 1;
+            if (l === 'EN') return 2;
+            return 3;
+        };
+        Object.keys(msdsDict).forEach(function (ma) {
+            msdsDict[ma].sort(function (a, b) {
+                if (partRank(a.part) !== partRank(b.part)) return partRank(a.part) - partRank(b.part);
+                if (langRank(a.lang) !== langRank(b.lang)) return langRank(a.lang) - langRank(b.lang);
+                return a.name.localeCompare(b.name);
+            });
+        });
+
+        if (Object.keys(msdsDict).length > 0) {
+            setBigCache(cache, 'CACHE_MSDS_DATA_V2', msdsDict, 600);
+        } else {
+            LAST_MSDS_ERROR = 'Thư mục MSDS đọc được nhưng không có file nào (kiểm tra MSDS_FOLDER_ID và quyền truy cập).';
+        }
+    } catch (e) {
+        LAST_MSDS_ERROR = e.toString();
+        console.warn('Lỗi đọc thư mục MSDS:', e);
+    }
+    return msdsDict;
+}
+
+function doGet(e) {
+    // Endpoint JSON phục vụ Web ReactJS lấy danh sách MSDS từ Google Drive
+    if (e && e.parameter && e.parameter.action === 'getMsds') {
+        const force = e.parameter.force === 'true';
+        const msdsDict = getMsdsData(force);
+        return ContentService.createTextOutput(JSON.stringify({
+            status: 'success',
+            folderId: MSDS_FOLDER_ID,
+            folderUrl: 'https://drive.google.com/drive/folders/' + MSDS_FOLDER_ID,
+            msdsDict: msdsDict
+        })).setMimeType(ContentService.MimeType.JSON);
     }
 
     // Trả về HTML Shell ngay lập tức (<0.8s) để trình duyệt vẽ UI tức thì, KHÔNG BỊ PENDING!
@@ -120,142 +313,6 @@ function doGet(e) {
         .setTitle('KHO SƠN DDC-LA')
         .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL)
         .addMetaTag('viewport', 'width=device-width, initial-scale=1');
-}
-
-// --- XÁC THỰC CHỮ KÝ GOOGLE ID TOKEN (CHỐNG GIẢ MẠO EMAIL TỪ CLIENT) ---
-function verifyGoogleIdToken(idToken) {
-    if (!idToken || typeof idToken !== 'string' || idToken.split('.').length !== 3) {
-        return {
-            ok: false,
-            message: 'Thiếu mã xác thực Google ID Token. Vui lòng đăng nhập tài khoản Google trước khi thao tác!'
-        };
-    }
-
-    const cache = CacheService.getScriptCache();
-    let cacheKey = '';
-    try {
-        const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, idToken);
-        const hex = digest.map(function (b) {
-            return ('0' + ((b < 0 ? b + 256 : b).toString(16))).slice(-2);
-        }).join('').substring(0, 40);
-        cacheKey = 'GIS_TOK_' + hex;
-        const cachedEmail = cache.get(cacheKey);
-        if (cachedEmail) {
-            return { ok: true, email: cachedEmail };
-        }
-    } catch (e) { }
-
-    try {
-        const verifyUrl = 'https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(idToken);
-        const resp = UrlFetchApp.fetch(verifyUrl, { muteHttpExceptions: true });
-        if (resp.getResponseCode() !== 200) {
-            return {
-                ok: false,
-                message: 'Phiên đăng nhập Google không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại!'
-            };
-        }
-
-        const info = JSON.parse(resp.getContentText() || '{}');
-        const validIss = info.iss === 'accounts.google.com' || info.iss === 'https://accounts.google.com';
-        const emailVerified = String(info.email_verified).toLowerCase() === 'true';
-        const email = (info.email || '').toString().toLowerCase().trim();
-        const nowSec = Math.floor(Date.now() / 1000);
-        const expSec = Number(info.exp || 0);
-
-        if (!validIss || !emailVerified || !email || (expSec > 0 && expSec <= nowSec)) {
-            return {
-                ok: false,
-                message: 'Tài khoản Google chưa xác thực email hoặc phiên đã hết hạn!'
-            };
-        }
-
-        const expectedAud = (GOOGLE_CLIENT_ID || '').toString().trim();
-        if (expectedAud && info.aud !== expectedAud) {
-            return {
-                ok: false,
-                message: 'Google ID Token không khớp Client ID của hệ thống Kho Sơn DDC-LA!'
-            };
-        }
-
-        if (cacheKey && expSec > nowSec + 20) {
-            const ttl = Math.max(30, Math.min(3300, expSec - nowSec - 15));
-            try { cache.put(cacheKey, email, ttl); } catch (e) { }
-        }
-
-        return { ok: true, email: email };
-    } catch (err) {
-        return {
-            ok: false,
-            message: 'Lỗi kiểm tra chữ ký Google ID Token: ' + err.toString()
-        };
-    }
-}
-
-// --- API NHẬN DỮ LIỆU XỬ LÝ NGẦM TỪ WEB REACTJS (POST) ---
-function doPost(e) {
-    const lock = LockService.getScriptLock();
-    try {
-        lock.waitLock(25000);
-        if (!e || !e.postData || !e.postData.contents) {
-            return jsonResponse({ status: 'error', message: 'Không nhận được dữ liệu gửi lên (Empty payload)!' });
-        }
-
-        const body = JSON.parse(e.postData.contents);
-        const action = body.action;
-
-        if (action === 'getData') {
-            let readEmail = (body.userEmail || '').toString().toLowerCase().trim();
-            if (body.idToken) {
-                const tk = verifyGoogleIdToken(body.idToken);
-                if (tk.ok) readEmail = tk.email;
-            }
-            return jsonResponse(getDataFromServer(null, null, readEmail, Boolean(body.forceRefresh)));
-        }
-
-        // Bắt buộc xác thực chữ ký Google ID Token cho mọi thao tác ghi dữ liệu
-        const WRITE_ACTIONS = ['saveNhap', 'saveXuat', 'saveNhapBulk', 'saveXuatBulk', 'chuyenViTriKho', 'saveSetting'];
-        if (WRITE_ACTIONS.indexOf(action) !== -1) {
-            const tokenCheck = verifyGoogleIdToken(body.idToken);
-            if (!tokenCheck.ok) {
-                return jsonResponse({ status: 'error', message: tokenCheck.message });
-            }
-            const verifiedEmail = tokenCheck.email;
-
-            let result;
-            switch (action) {
-                case 'saveNhap':
-                    result = saveNhap(body.payload, verifiedEmail);
-                    break;
-                case 'saveXuat':
-                    result = saveXuat(body.payload, verifiedEmail);
-                    break;
-                case 'saveNhapBulk':
-                    result = saveNhapBulk(body.payload, verifiedEmail);
-                    break;
-                case 'saveXuatBulk':
-                    result = saveXuatBulk(body.payload, verifiedEmail);
-                    break;
-                case 'chuyenViTriKho':
-                    result = chuyenViTriKho(body.payload, verifiedEmail);
-                    break;
-                case 'saveSetting':
-                    result = saveSetting(body.settingType, body.data, verifiedEmail);
-                    break;
-            }
-            return jsonResponse(result);
-        }
-
-        return jsonResponse({ status: 'error', message: 'Action không hợp lệ: ' + action });
-    } catch (err) {
-        return jsonResponse({ status: 'error', message: err.toString() });
-    } finally {
-        try { lock.releaseLock(); } catch (e) {}
-    }
-}
-
-function jsonResponse(obj) {
-    return ContentService.createTextOutput(JSON.stringify(obj))
-        .setMimeType(ContentService.MimeType.JSON);
 }
 
 function getDataFromServer(optSs, optPerms, optUserEmail, forceRefresh) {
@@ -272,6 +329,10 @@ function getDataFromServer(optSs, optPerms, optUserEmail, forceRefresh) {
                 cachedData.currentUserEmail = userEmail;
                 cachedData.isAdmin = perms.adminEmails.includes(userEmail);
                 cachedData.users = perms.users;
+                if (!cachedData.msdsDict || Object.keys(cachedData.msdsDict).length === 0) {
+                    cachedData.msdsDict = getMsdsData(false);
+                    cachedData.msdsError = LAST_MSDS_ERROR;
+                }
                 return cachedData;
             }
         }
@@ -369,8 +430,9 @@ function getDataFromServer(optSs, optPerms, optUserEmail, forceRefresh) {
         let inventory = {};
         let logs = [];
         let locationBatches = {}; // Lưu danh sách các lô hàng tại từng vị trí (ma|kho|vt)
-        let transferPool = {};    // Lưu các phần lô được xuất điều chuyển theo mã phiếu
-        let itemFirstImport = {}; // Lưu ngày nhập hàng đầu tiên của từng mã vật tư
+        let locationDeficit = {}; // Bù trừ âm tồn tạm thời tại vị trí để không giữ lại lô cũ ảo (01/01/2026)
+        let transferPool = {};    // Lưu các phần lô được xuất điều chuyển theo mã VT + mã phiếu
+        const EPS = 1e-6;         // Ngưỡng bỏ sai số số thực khi trừ lô FIFO
 
         const numCache = {};
         const getNum = (dispVal) => {
@@ -421,9 +483,18 @@ function getDataFromServer(optSs, optPerms, optUserEmail, forceRefresh) {
                 return ts;
             }
 
-            let dmy = str.match(/^(\d{1,2})[-\/\.](\d{1,2})[-\/\.](\d{4})/);
+            let dmy = str.match(/^(\d{1,2})[-\/\.](\d{1,2})[-\/\.](\d{2}|\d{4})$/);
             if (dmy) {
-                let ts = new Date(parseInt(dmy[3]), parseInt(dmy[2]) - 1, parseInt(dmy[1])).getTime();
+                let yr = parseInt(dmy[3], 10);
+                if (yr < 100) yr += 2000;
+                let ts = new Date(yr, parseInt(dmy[2], 10) - 1, parseInt(dmy[1], 10)).getTime();
+                tsCache[str] = ts;
+                return ts;
+            }
+
+            let dmyPrefix = str.match(/^(\d{1,2})[-\/\.](\d{1,2})[-\/\.](\d{4})/);
+            if (dmyPrefix) {
+                let ts = new Date(parseInt(dmyPrefix[3], 10), parseInt(dmyPrefix[2], 10) - 1, parseInt(dmyPrefix[1], 10)).getTime();
                 tsCache[str] = ts;
                 return ts;
             }
@@ -434,7 +505,7 @@ function getDataFromServer(optSs, optPerms, optUserEmail, forceRefresh) {
             return res;
         };
 
-        // Tạo bảng băm tra cứu Dự án siêu nhanh O(1), loại bỏ hoàn toàn việc Object.keys().find lặp lại hàng triệu lần
+        // Tạo bảng băm tra cứu Dự án siêu nhanh O(1)
         const duanUpper = {};
         const duanByTenUpper = {};
         if (masterData && masterData.duan) {
@@ -462,7 +533,6 @@ function getDataFromServer(optSs, optPerms, optUserEmail, forceRefresh) {
             let note = (d[12] || "").trim();
             let ts = getTimestamp(d[2]);
 
-            // Chuẩn hóa siêu nhanh O(1) Mã DA & Tên DA
             let uMa = maDa.toUpperCase();
             let uTen = tenDa.toUpperCase();
             if (!tenDa && uMa && duanUpper[uMa]) {
@@ -475,13 +545,6 @@ function getDataFromServer(optSs, optPerms, optUserEmail, forceRefresh) {
             }
 
             let isTransfer = p.toUpperCase().startsWith('DC') || maDa.toUpperCase() === 'CHUYENKHO' || maDa.toUpperCase() === 'DIEUCHUYEN' || tenDa.toLowerCase().includes('điều chuyển') || ncc_xuong.toLowerCase().includes('điều chuyển') || note.toLowerCase().includes('chuyển từ');
-
-            // Ghi nhận ngày nhập hàng thực tế đầu tiên từ nhà cung cấp (để làm mốc tuổi tồn dự phòng)
-            if (!isTransfer && ts > 0) {
-                if (!itemFirstImport[ma] || ts < itemFirstImport[ma].dateNum) {
-                    itemFirstImport[ma] = { dateNum: ts, dateStr: d[2] };
-                }
-            }
 
             allTransactions.push({
                 type: 'NHẬP',
@@ -517,7 +580,6 @@ function getDataFromServer(optSs, optPerms, optUserEmail, forceRefresh) {
             let note = (d[12] || "").trim();
             let ts = getTimestamp(d[2]);
 
-            // Chuẩn hóa siêu nhanh O(1) Mã DA & Tên DA
             let uMa = maDa.toUpperCase();
             let uTen = tenDa.toUpperCase();
             if (!tenDa && uMa && duanUpper[uMa]) {
@@ -551,15 +613,43 @@ function getDataFromServer(optSs, optPerms, optUserEmail, forceRefresh) {
             });
         });
 
-        // Sắp xếp theo dòng thời gian chuẩn: Khi cùng ngày, XUẤT chuyển kho xử lý trước NHẬP chuyển kho
+        // Sắp xếp dòng thời gian chuẩn khi cùng ngày:
+        // 1. NHẬP thường -> 2. XUẤT chuyển kho -> 3. NHẬP chuyển kho -> 4. XUẤT thường
+        const getTxPriority = (tx) => {
+            if (tx.type === 'NHẬP' && !tx.isTransfer) return 1;
+            if (tx.type === 'XUẤT' && tx.isTransfer) return 2;
+            if (tx.type === 'NHẬP' && tx.isTransfer) return 3;
+            return 4;
+        };
+
         allTransactions.sort((a, b) => {
             if (a.ts !== b.ts) return a.ts - b.ts;
-            if (a.isTransfer && b.isTransfer) {
-                if (a.type === 'XUẤT' && b.type === 'NHẬP') return -1;
-                if (a.type === 'NHẬP' && b.type === 'XUẤT') return 1;
-            }
+            const pA = getTxPriority(a);
+            const pB = getTxPriority(b);
+            if (pA !== pB) return pA - pB;
             return a.order - b.order;
         });
+
+        const buildTransferKey = (ma, p, ts) => {
+            const pClean = (p || '').toString().trim().toUpperCase();
+            if (!pClean || pClean === '-') return ma + '|NO_P_' + ts;
+            return ma + '|' + pClean;
+        };
+
+        const pushBatchWithDeficit = (key, batch) => {
+            if (!batch || batch.sl <= EPS) return;
+            let def = locationDeficit[key] || 0;
+            if (def > EPS) {
+                if (batch.sl <= def + EPS) {
+                    locationDeficit[key] = Math.max(0, def - batch.sl);
+                    return;
+                } else {
+                    batch = { dateNum: batch.dateNum, dateStr: batch.dateStr, sl: batch.sl - def };
+                    locationDeficit[key] = 0;
+                }
+            }
+            locationBatches[key].push(batch);
+        };
 
         // 3. Thực thi FIFO chi tiết từng vị trí và truyền thừa ngày nhập gốc khi đổi vị trí
         allTransactions.forEach(tx => {
@@ -567,6 +657,8 @@ function getDataFromServer(optSs, optPerms, optUserEmail, forceRefresh) {
 
             if (!inventory[key]) {
                 inventory[key] = { ma: tx.ma, ten: tx.ten, nhap: 0, xuat: 0, ton: 0, kho: tx.kho, vt: tx.vt };
+            } else if (!inventory[key].ten && tx.ten) {
+                inventory[key].ten = tx.ten;
             }
             if (!locationBatches[key]) locationBatches[key] = [];
 
@@ -591,34 +683,41 @@ function getDataFromServer(optSs, optPerms, optUserEmail, forceRefresh) {
                 inventory[key].nhap += tx.sl;
 
                 if (tx.isTransfer) {
-                    // Nhập do chuyển vị trí: lấy lại lô gốc từ transferPool
-                    let transferKey = tx.ma + "|" + tx.p;
-                    let pool = transferPool[transferKey] || transferPool[tx.p];
+                    // Nhập do chuyển vị trí: lấy lại đúng lô gốc từ transferPool theo (ma|phieu) trong cửa sổ hợp lệ
+                    let transferKey = buildTransferKey(tx.ma, tx.p, tx.ts);
+                    let pool = transferPool[transferKey];
+                    // Bỏ qua các slice mồ côi quá 14 ngày (tránh trùng mã phiếu chung như "DC" từ đầu năm)
+                    if (pool && pool.length > 0 && tx.ts > 0) {
+                        while (pool.length > 0 && pool[0].exportTs > 0 && (tx.ts - pool[0].exportTs) > 14 * 86400000) {
+                            pool.shift();
+                        }
+                    }
                     let needed = tx.sl;
 
                     if (pool && pool.length > 0) {
-                        while (pool.length > 0 && needed > 0) {
+                        while (pool.length > 0 && needed > EPS) {
                             let slice = pool[0];
-                            if (slice.sl <= needed) {
-                                locationBatches[key].push({ dateNum: slice.dateNum, dateStr: slice.dateStr, sl: slice.sl });
-                                needed -= slice.sl;
+                            if (slice.sl <= needed + EPS) {
+                                pushBatchWithDeficit(key, { dateNum: slice.dateNum, dateStr: slice.dateStr, sl: slice.sl });
+                                needed = Math.max(0, needed - slice.sl);
                                 pool.shift();
                             } else {
-                                locationBatches[key].push({ dateNum: slice.dateNum, dateStr: slice.dateStr, sl: needed });
+                                pushBatchWithDeficit(key, { dateNum: slice.dateNum, dateStr: slice.dateStr, sl: needed });
                                 slice.sl -= needed;
                                 needed = 0;
                             }
                         }
                     }
 
-                    if (needed > 0) {
-                        // Nếu không tìm thấy lô gốc chuyển, fallback về ngày nhập đầu tiên của vật tư
-                        let fb = itemFirstImport[tx.ma] || { dateNum: tx.ts, dateStr: tx.dateStr };
-                        locationBatches[key].push({ dateNum: fb.dateNum, dateStr: fb.dateStr, sl: needed });
+                    if (needed > EPS) {
+                        // Không dùng itemFirstImport (tránh tuổi tồn nhảy về 01/01/2026), fallback về ngày giao dịch chuyển kho
+                        pushBatchWithDeficit(key, { dateNum: tx.ts, dateStr: tx.dateStr, sl: needed });
                     }
                 } else {
                     // Nhập thông thường từ Nhà cung cấp
-                    locationBatches[key].push({ dateNum: tx.ts, dateStr: tx.dateStr, sl: tx.sl });
+                    if (tx.sl > EPS) {
+                        pushBatchWithDeficit(key, { dateNum: tx.ts, dateStr: tx.dateStr, sl: tx.sl });
+                    }
                 }
             } else {
                 // XUẤT
@@ -630,11 +729,11 @@ function getDataFromServer(optSs, optPerms, optUserEmail, forceRefresh) {
                     locationBatches[key].sort((a, b) => a.dateNum - b.dateNum);
                 }
 
-                while (locationBatches[key].length > 0 && deductLeft > 0) {
+                while (locationBatches[key].length > 0 && deductLeft > EPS) {
                     let b = locationBatches[key][0];
-                    if (b.sl <= deductLeft) {
+                    if (b.sl <= deductLeft + EPS) {
                         transferredSlices.push({ dateNum: b.dateNum, dateStr: b.dateStr, sl: b.sl });
-                        deductLeft -= b.sl;
+                        deductLeft = Math.max(0, deductLeft - b.sl);
                         locationBatches[key].shift();
                     } else {
                         transferredSlices.push({ dateNum: b.dateNum, dateStr: b.dateStr, sl: deductLeft });
@@ -643,18 +742,23 @@ function getDataFromServer(optSs, optPerms, optUserEmail, forceRefresh) {
                     }
                 }
 
-                if (deductLeft > 0) {
-                    let fb = itemFirstImport[tx.ma] || { dateNum: tx.ts, dateStr: tx.dateStr };
-                    transferredSlices.push({ dateNum: fb.dateNum, dateStr: fb.dateStr, sl: deductLeft });
+                if (deductLeft > EPS) {
+                    // Ghi nhận phần âm tồn tạm thời tại vị trí để cấn trừ khi có lô nhập bù sau đó
+                    locationDeficit[key] = (locationDeficit[key] || 0) + deductLeft;
+                    transferredSlices.push({ dateNum: tx.ts, dateStr: tx.dateStr, sl: deductLeft });
                 }
 
                 if (tx.isTransfer) {
-                    let transferKey = tx.ma + "|" + tx.p;
+                    let transferKey = buildTransferKey(tx.ma, tx.p, tx.ts);
                     if (!transferPool[transferKey]) transferPool[transferKey] = [];
-                    transferPool[transferKey].push(...transferredSlices);
-
-                    if (!transferPool[tx.p]) transferPool[tx.p] = [];
-                    transferPool[tx.p].push(...transferredSlices);
+                    transferredSlices.forEach(s => {
+                        transferPool[transferKey].push({
+                            dateNum: s.dateNum,
+                            dateStr: s.dateStr,
+                            sl: s.sl,
+                            exportTs: tx.ts
+                        });
+                    });
                 }
             }
         });
@@ -668,12 +772,32 @@ function getDataFromServer(optSs, optPerms, optUserEmail, forceRefresh) {
             i.xuat = Math.round(i.xuat * 1000) / 1000;
 
             let key = i.ma + "|" + i.kho + "|" + i.vt;
-            let batches = locationBatches[key] || [];
-            batches.sort((a, b) => a.dateNum - b.dateNum);
+            let rawBatches = (locationBatches[key] || [])
+                .filter(b => b.sl > EPS)
+                .map(b => ({ dateNum: b.dateNum, dateStr: b.dateStr, sl: b.sl }));
+            rawBatches.sort((a, b) => a.dateNum - b.dateNum);
+
+            // Đảm bảo tổng lượng các lô còn lại khớp chặt chẽ với tồn thực tế i.ton (cắt bỏ mọi lô cũ dư thừa nếu có)
+            if (i.ton > EPS && rawBatches.length > 0) {
+                let batchSum = rawBatches.reduce((acc, b) => acc + b.sl, 0);
+                let excess = batchSum - i.ton;
+                while (excess > EPS && rawBatches.length > 0) {
+                    if (rawBatches[0].sl <= excess + EPS) {
+                        excess -= rawBatches[0].sl;
+                        rawBatches.shift();
+                    } else {
+                        rawBatches[0].sl -= excess;
+                        excess = 0;
+                    }
+                }
+            }
+
+            let datedBatches = rawBatches.filter(b => b.dateNum > 0);
+            let batches = datedBatches.length > 0 ? datedBatches : rawBatches;
 
             if (batches.length > 0 && i.ton > 0) {
                 let oldest = batches[0];
-                i.oldestDate = oldest.dateStr || Utilities.formatDate(new Date(oldest.dateNum), "GMT+7", "dd/MM/yyyy");
+                i.oldestDate = oldest.dateStr || (oldest.dateNum > 0 ? Utilities.formatDate(new Date(oldest.dateNum), "GMT+7", "dd/MM/yyyy") : 'N/A');
                 i.oldestDateNum = oldest.dateNum;
                 if (oldest.dateNum > 0) {
                     i.ageDays = Math.max(0, Math.floor((nowTime - oldest.dateNum) / (1000 * 60 * 60 * 24)));
@@ -698,6 +822,9 @@ function getDataFromServer(optSs, optPerms, optUserEmail, forceRefresh) {
             return i;
         });
 
+        const msdsDict = getMsdsData(forceRefresh);
+        const msdsError = LAST_MSDS_ERROR;
+
         const finalResult = {
             status: 'success',
             inventory: invArray,
@@ -705,12 +832,14 @@ function getDataFromServer(optSs, optPerms, optUserEmail, forceRefresh) {
             master: masterData,
             mvtDict: mvtDict,
             mvtList: mvtList,
+            msdsDict: msdsDict,
+            msdsError: msdsError,
             users: perms.users,
             isAdmin: isAdmin,
             currentUserEmail: userEmail
         };
 
-        // Lưu toàn bộ dữ liệu vào BigCache trong 6 tiếng (21600s)
+        // Lưu toàn bộ dữ liệu vào BigCache
         setBigCache(cache, 'CACHE_FULL_STORE', finalResult, 60);
         return finalResult;
 
@@ -720,22 +849,16 @@ function getDataFromServer(optSs, optPerms, optUserEmail, forceRefresh) {
 }
 
 // --- HÀM KIỂM TRA QUYỀN ADMIN CHO CÁC HÀM GHI ---
-function checkAdminPermission(ss, optUserEmail) {
+function checkAdminPermission(ss) {
     const perms = getPermissionsData(ss);
-    let userEmail = (optUserEmail || '').toString().toLowerCase().trim();
-    if (!userEmail) {
-        try {
-            userEmail = Session.getActiveUser().getEmail().toLowerCase().trim();
-        } catch (e) { }
-    }
-    if (!userEmail) return false;
+    const userEmail = Session.getActiveUser().getEmail().toLowerCase().trim();
     return perms.adminEmails.includes(userEmail);
 }
 
-function saveNhap(payload, optUserEmail) {
+function saveNhap(payload) {
     try {
         const ss = SpreadsheetApp.openById(SS_ID);
-        if (!checkAdminPermission(ss, optUserEmail)) return { status: 'error', message: 'Bạn không có quyền thực hiện chức năng này!' };
+        if (!checkAdminPermission(ss)) return { status: 'error', message: 'Bạn không có quyền thực hiện chức năng này!' };
 
         const sheet = ss.getSheetByName('NHẬP');
         const rows = payload.items.map(item => [
@@ -747,10 +870,10 @@ function saveNhap(payload, optUserEmail) {
     } catch (e) { return { status: 'error', message: e.toString() }; }
 }
 
-function saveXuat(payload, optUserEmail) {
+function saveXuat(payload) {
     try {
         const ss = SpreadsheetApp.openById(SS_ID);
-        if (!checkAdminPermission(ss, optUserEmail)) return { status: 'error', message: 'Bạn không có quyền thực hiện chức năng này!' };
+        if (!checkAdminPermission(ss)) return { status: 'error', message: 'Bạn không có quyền thực hiện chức năng này!' };
 
         const sheet = ss.getSheetByName('XUẤT');
         const rows = payload.items.map(item => [
@@ -762,10 +885,10 @@ function saveXuat(payload, optUserEmail) {
     } catch (e) { return { status: 'error', message: e.toString() }; }
 }
 
-function saveSetting(type, data, optUserEmail) {
+function saveSetting(type, data) {
     try {
         const ss = SpreadsheetApp.openById(SS_ID);
-        if (!checkAdminPermission(ss, optUserEmail)) return { status: 'error', message: 'Bạn không có quyền thực hiện chức năng này!' };
+        if (!checkAdminPermission(ss)) return { status: 'error', message: 'Bạn không có quyền thực hiện chức năng này!' };
 
         if (type === 'MVT') {
             const sheet = ss.getSheetByName('MVT MỚI');
@@ -807,10 +930,10 @@ function saveSetting(type, data, optUserEmail) {
 }
 
 // --- HÀM LƯU NHẬP - XUẤT NÂNG CAO (MỖI DÒNG ĐỘC LẬP) ---
-function saveNhapBulk(payload, optUserEmail) {
+function saveNhapBulk(payload) {
     try {
         const ss = SpreadsheetApp.openById(SS_ID);
-        if (!checkAdminPermission(ss, optUserEmail)) return { status: 'error', message: 'Bạn không có quyền thực hiện chức năng này!' };
+        if (!checkAdminPermission(ss)) return { status: 'error', message: 'Bạn không có quyền thực hiện chức năng này!' };
 
         const sheet = ss.getSheetByName('NHẬP');
         const rows = payload.items.map(item => [
@@ -822,10 +945,10 @@ function saveNhapBulk(payload, optUserEmail) {
     } catch (e) { return { status: 'error', message: e.toString() }; }
 }
 
-function saveXuatBulk(payload, optUserEmail) {
+function saveXuatBulk(payload) {
     try {
         const ss = SpreadsheetApp.openById(SS_ID);
-        if (!checkAdminPermission(ss, optUserEmail)) return { status: 'error', message: 'Bạn không có quyền thực hiện chức năng này!' };
+        if (!checkAdminPermission(ss)) return { status: 'error', message: 'Bạn không có quyền thực hiện chức năng này!' };
 
         const sheet = ss.getSheetByName('XUẤT');
         const rows = payload.items.map(item => [
@@ -838,10 +961,10 @@ function saveXuatBulk(payload, optUserEmail) {
 }
 
 // --- HÀM ĐỔI VỊ TRÍ KHO VẬT TƯ ---
-function chuyenViTriKho(payload, optUserEmail) {
+function chuyenViTriKho(payload) {
     try {
         const ss = SpreadsheetApp.openById(SS_ID);
-        if (!checkAdminPermission(ss, optUserEmail)) return { status: 'error', message: 'Chỉ Quản trị viên (Admin) mới có quyền đổi vị trí kho!' };
+        if (!checkAdminPermission(ss)) return { status: 'error', message: 'Chỉ Quản trị viên (Admin) mới có quyền đổi vị trí kho!' };
 
         const sNhap = ss.getSheetByName('NHẬP');
         const sXuat = ss.getSheetByName('XUẤT');

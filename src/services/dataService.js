@@ -7,12 +7,18 @@ import {
 
 const ENV = import.meta.env;
 
+export const DEFAULT_MSDS_FOLDER_ID = '1EVcrmQgQkKokpSr71Toqr8WCikkQM2FW';
+
 export const CONFIG_URLS = {
   NHAP: (ENV.VITE_NHAP || ENV.NHAP || '').trim(),
   XUAT: (ENV.VITE_XUAT || ENV.XUAT || '').trim(),
   DATA: (ENV.VITE_DATA || ENV.DATA || '').trim(),
   MVT_MOI: (ENV.VITE_MVT_MOI || ENV.MVT_MOI || '').trim(),
+  API_APPSCRIPT: (ENV.VITE_API_APPSCRIPT || ENV.API_APPSCRIPT || '').trim(),
+  MSDS_FOLDER_ID: (ENV.VITE_MSDS_FOLDER_ID || ENV.MSDS_FOLDER_ID || DEFAULT_MSDS_FOLDER_ID).trim(),
 };
+
+export const MSDS_DRIVE_FOLDER_URL = `https://drive.google.com/drive/folders/${CONFIG_URLS.MSDS_FOLDER_ID}`;
 
 async function fetchCsvRows(url) {
   if (!url) return [];
@@ -115,8 +121,8 @@ export function buildWarehouseStore({ nhapRows, xuatRows, dataRows, mvtRows }) {
     return parsed;
   };
 
-  const itemFirstImport = {};
   const allTransactions = [];
+  const EPS = 1e-6;
 
   const collectTx = (rows, type) => {
     rows.slice(1).forEach((d, idx) => {
@@ -153,12 +159,6 @@ export function buildWarehouseStore({ nhapRows, xuatRows, dataRows, mvtRows }) {
         ncc_xuong.toLowerCase().includes('điều chuyển') ||
         note.toLowerCase().includes('chuyển từ');
 
-      if (type === 'NHẬP' && !isTransfer && ts > 0) {
-        if (!itemFirstImport[ma] || ts < itemFirstImport[ma].dateNum) {
-          itemFirstImport[ma] = { dateNum: ts, dateStr };
-        }
-      }
-
       const tenRaw = (d[5] || '').toString().trim();
       const dvtRaw = (d[6] || '').toString().trim();
 
@@ -186,19 +186,48 @@ export function buildWarehouseStore({ nhapRows, xuatRows, dataRows, mvtRows }) {
   collectTx(vNhap, 'NHẬP');
   collectTx(vXuat, 'XUẤT');
 
+  // Thứ tự chuẩn khi giao dịch cùng ngày:
+  // 1. NHẬP thường -> 2. XUẤT chuyển kho -> 3. NHẬP chuyển kho -> 4. XUẤT thường
+  const getTxPriority = (tx) => {
+    if (tx.type === 'NHẬP' && !tx.isTransfer) return 1;
+    if (tx.type === 'XUẤT' && tx.isTransfer) return 2;
+    if (tx.type === 'NHẬP' && tx.isTransfer) return 3;
+    return 4;
+  };
+
   allTransactions.sort((a, b) => {
     if (a.ts !== b.ts) return a.ts - b.ts;
-    if (a.isTransfer && b.isTransfer) {
-      if (a.type === 'XUẤT' && b.type === 'NHẬP') return -1;
-      if (a.type === 'NHẬP' && b.type === 'XUẤT') return 1;
-    }
+    const pA = getTxPriority(a);
+    const pB = getTxPriority(b);
+    if (pA !== pB) return pA - pB;
     return a.order - b.order;
   });
 
   const inventory = {};
   const logs = [];
   const locationBatches = {};
+  const locationDeficit = {};
   const transferPool = {};
+
+  const buildTransferKey = (ma, p, ts) => {
+    const pClean = (p || '').toString().trim().toUpperCase();
+    if (!pClean || pClean === '-') return `${ma}|NO_P_${ts}`;
+    return `${ma}|${pClean}`;
+  };
+
+  const pushBatchWithDeficit = (key, batch) => {
+    if (!batch || batch.sl <= EPS) return;
+    const def = locationDeficit[key] || 0;
+    if (def > EPS) {
+      if (batch.sl <= def + EPS) {
+        locationDeficit[key] = Math.max(0, def - batch.sl);
+        return;
+      }
+      batch = { dateNum: batch.dateNum, dateStr: batch.dateStr, sl: batch.sl - def };
+      locationDeficit[key] = 0;
+    }
+    locationBatches[key].push(batch);
+  };
 
   allTransactions.forEach((tx) => {
     const key = `${tx.ma}|${tx.kho}|${tx.vt}`;
@@ -240,30 +269,35 @@ export function buildWarehouseStore({ nhapRows, xuatRows, dataRows, mvtRows }) {
     if (tx.type === 'NHẬP') {
       inventory[key].nhap += tx.sl;
       if (tx.isTransfer) {
-        const transferKey = `${tx.ma}|${tx.p}`;
-        const pool = transferPool[transferKey] || transferPool[tx.p];
+        const transferKey = buildTransferKey(tx.ma, tx.p, tx.ts);
+        const pool = transferPool[transferKey];
+        if (pool && pool.length > 0 && tx.ts > 0) {
+          while (pool.length > 0 && pool[0].exportTs > 0 && tx.ts - pool[0].exportTs > 14 * 86400000) {
+            pool.shift();
+          }
+        }
         let needed = tx.sl;
 
         if (pool && pool.length > 0) {
-          while (pool.length > 0 && needed > 0) {
+          while (pool.length > 0 && needed > EPS) {
             const slice = pool[0];
-            if (slice.sl <= needed) {
-              locationBatches[key].push({ dateNum: slice.dateNum, dateStr: slice.dateStr, sl: slice.sl });
-              needed -= slice.sl;
+            if (slice.sl <= needed + EPS) {
+              pushBatchWithDeficit(key, { dateNum: slice.dateNum, dateStr: slice.dateStr, sl: slice.sl });
+              needed = Math.max(0, needed - slice.sl);
               pool.shift();
             } else {
-              locationBatches[key].push({ dateNum: slice.dateNum, dateStr: slice.dateStr, sl: needed });
+              pushBatchWithDeficit(key, { dateNum: slice.dateNum, dateStr: slice.dateStr, sl: needed });
               slice.sl -= needed;
               needed = 0;
             }
           }
         }
-        if (needed > 0) {
-          const fb = itemFirstImport[tx.ma] || { dateNum: tx.ts, dateStr: tx.dateStr };
-          locationBatches[key].push({ dateNum: fb.dateNum, dateStr: fb.dateStr, sl: needed });
+        if (needed > EPS) {
+          // Không fallback về ngày nhập đầu tiên (01/01/2026), sử dụng đúng ngày giao dịch chuyển kho
+          pushBatchWithDeficit(key, { dateNum: tx.ts, dateStr: tx.dateStr, sl: needed });
         }
-      } else {
-        locationBatches[key].push({ dateNum: tx.ts, dateStr: tx.dateStr, sl: tx.sl });
+      } else if (tx.sl > EPS) {
+        pushBatchWithDeficit(key, { dateNum: tx.ts, dateStr: tx.dateStr, sl: tx.sl });
       }
     } else {
       inventory[key].xuat += tx.sl;
@@ -277,11 +311,11 @@ export function buildWarehouseStore({ nhapRows, xuatRows, dataRows, mvtRows }) {
         locationBatches[key].sort((a, b) => a.dateNum - b.dateNum);
       }
 
-      while (locationBatches[key].length > 0 && deductLeft > 0) {
+      while (locationBatches[key].length > 0 && deductLeft > EPS) {
         const b = locationBatches[key][0];
-        if (b.sl <= deductLeft) {
+        if (b.sl <= deductLeft + EPS) {
           transferredSlices.push({ dateNum: b.dateNum, dateStr: b.dateStr, sl: b.sl });
-          deductLeft -= b.sl;
+          deductLeft = Math.max(0, deductLeft - b.sl);
           locationBatches[key].shift();
         } else {
           transferredSlices.push({ dateNum: b.dateNum, dateStr: b.dateStr, sl: deductLeft });
@@ -290,18 +324,22 @@ export function buildWarehouseStore({ nhapRows, xuatRows, dataRows, mvtRows }) {
         }
       }
 
-      if (deductLeft > 0) {
-        const fb = itemFirstImport[tx.ma] || { dateNum: tx.ts, dateStr: tx.dateStr };
-        transferredSlices.push({ dateNum: fb.dateNum, dateStr: fb.dateStr, sl: deductLeft });
+      if (deductLeft > EPS) {
+        locationDeficit[key] = (locationDeficit[key] || 0) + deductLeft;
+        transferredSlices.push({ dateNum: tx.ts, dateStr: tx.dateStr, sl: deductLeft });
       }
 
       if (tx.isTransfer) {
-        const transferKey = `${tx.ma}|${tx.p}`;
+        const transferKey = buildTransferKey(tx.ma, tx.p, tx.ts);
         if (!transferPool[transferKey]) transferPool[transferKey] = [];
-        transferPool[transferKey].push(...transferredSlices);
-
-        if (!transferPool[tx.p]) transferPool[tx.p] = [];
-        transferPool[tx.p].push(...transferredSlices);
+        transferredSlices.forEach((s) => {
+          transferPool[transferKey].push({
+            dateNum: s.dateNum,
+            dateStr: s.dateStr,
+            sl: s.sl,
+            exportTs: tx.ts,
+          });
+        });
       }
     }
   });
@@ -313,8 +351,27 @@ export function buildWarehouseStore({ nhapRows, xuatRows, dataRows, mvtRows }) {
     i.xuat = Math.round(i.xuat * 1000) / 1000;
 
     const key = `${i.ma}|${i.kho}|${i.vt}`;
-    const batches = locationBatches[key] || [];
-    batches.sort((a, b) => a.dateNum - b.dateNum);
+    const rawBatches = (locationBatches[key] || [])
+      .filter((b) => b.sl > EPS)
+      .map((b) => ({ dateNum: b.dateNum, dateStr: b.dateStr, sl: b.sl }));
+    rawBatches.sort((a, b) => a.dateNum - b.dateNum);
+
+    if (i.ton > EPS && rawBatches.length > 0) {
+      const batchSum = rawBatches.reduce((acc, b) => acc + b.sl, 0);
+      let excess = batchSum - i.ton;
+      while (excess > EPS && rawBatches.length > 0) {
+        if (rawBatches[0].sl <= excess + EPS) {
+          excess -= rawBatches[0].sl;
+          rawBatches.shift();
+        } else {
+          rawBatches[0].sl -= excess;
+          excess = 0;
+        }
+      }
+    }
+
+    const datedBatches = rawBatches.filter((b) => b.dateNum > 0);
+    const batches = datedBatches.length > 0 ? datedBatches : rawBatches;
 
     if (batches.length > 0 && i.ton > 0) {
       const oldest = batches[0];
@@ -359,4 +416,64 @@ export async function fetchAllWarehouseData() {
   ]);
 
   return buildWarehouseStore({ nhapRows, xuatRows, dataRows, mvtRows });
+}
+
+/**
+ * Tải danh mục file MSDS (MVT-PARTA/B-VI/EN) từ API /api/msds hoặc trực tiếp từ Apps Script getMsds
+ */
+export async function fetchMsdsCatalog(force = false) {
+  try {
+    const res = await fetch(`/api/msds${force ? '?force=true' : ''}`, { cache: 'no-store' });
+    if (res.ok) {
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        const data = await res.json();
+        if (data && data.msdsDict && Object.keys(data.msdsDict).length > 0) {
+          return {
+            msdsDict: data.msdsDict,
+            folderUrl: data.folderUrl || MSDS_DRIVE_FOLDER_URL,
+            folderRestricted: Boolean(data.folderRestricted),
+          };
+        }
+        if (data && data.folderRestricted && !CONFIG_URLS.API_APPSCRIPT) {
+          return {
+            msdsDict: {},
+            folderUrl: data.folderUrl || MSDS_DRIVE_FOLDER_URL,
+            folderRestricted: true,
+          };
+        }
+      }
+    }
+  } catch {
+    // Fallback xuống gọi trực tiếp Apps Script nếu chạy static
+  }
+
+  if (CONFIG_URLS.API_APPSCRIPT) {
+    try {
+      const sep = CONFIG_URLS.API_APPSCRIPT.includes('?') ? '&' : '?';
+      const url = `${CONFIG_URLS.API_APPSCRIPT}${sep}action=getMsds${force ? '&force=true' : ''}`;
+      const res = await fetch(url, { redirect: 'follow' });
+      if (res.ok) {
+        const text = await res.text();
+        if (text.trim().startsWith('{')) {
+          const json = JSON.parse(text);
+          if (json && json.status === 'success' && json.msdsDict) {
+            return {
+              msdsDict: json.msdsDict,
+              folderUrl: json.folderUrl || MSDS_DRIVE_FOLDER_URL,
+              folderRestricted: false,
+            };
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return {
+    msdsDict: {},
+    folderUrl: MSDS_DRIVE_FOLDER_URL,
+    folderRestricted: false,
+  };
 }

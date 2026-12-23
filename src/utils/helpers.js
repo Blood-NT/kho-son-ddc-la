@@ -72,9 +72,16 @@ export function parseDateToTimestamp(val) {
     return new Date(parseInt(iso[1], 10), parseInt(iso[2], 10) - 1, parseInt(iso[3], 10)).getTime();
   }
 
-  const dmy = str.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})/);
+  const dmy = str.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2}|\d{4})$/);
   if (dmy) {
-    return new Date(parseInt(dmy[3], 10), parseInt(dmy[2], 10) - 1, parseInt(dmy[1], 10)).getTime();
+    let yr = parseInt(dmy[3], 10);
+    if (yr < 100) yr += 2000;
+    return new Date(yr, parseInt(dmy[2], 10) - 1, parseInt(dmy[1], 10)).getTime();
+  }
+
+  const dmyPrefix = str.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})/);
+  if (dmyPrefix) {
+    return new Date(parseInt(dmyPrefix[3], 10), parseInt(dmyPrefix[2], 10) - 1, parseInt(dmyPrefix[1], 10)).getTime();
   }
 
   const parsed = new Date(str);

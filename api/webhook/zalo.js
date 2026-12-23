@@ -417,8 +417,8 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
         }
     }
 
-    const itemFirstImport = {};
     const txList = [];
+    const EPS = 1e-6;
 
     const pushTx = (rows, type) => {
         rows.slice(1).forEach((d, idx) => {
@@ -457,12 +457,6 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
                 ncc_xuong.toLowerCase().includes('điều chuyển') ||
                 note.toLowerCase().includes('chuyển từ');
 
-            if (type === 'NHẬP' && !isTransfer && ts > 0) {
-                if (!itemFirstImport[ma] || ts < itemFirstImport[ma].dateNum) {
-                    itemFirstImport[ma] = { dateNum: ts, dateStr: normalizedDateStr };
-                }
-            }
-
             txList.push({
                 type, order: idx, ts, dateStr: normalizedDateStr, p, ma,
                 ten: String(d[5] || '').trim() || mvtDict[ma]?.ten || '',
@@ -475,19 +469,46 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
     pushTx(nhapRows, 'NHẬP');
     pushTx(xuatRows, 'XUẤT');
 
+    const getTxPriority = (tx) => {
+        if (tx.type === 'NHẬP' && !tx.isTransfer) return 1;
+        if (tx.type === 'XUẤT' && tx.isTransfer) return 2;
+        if (tx.type === 'NHẬP' && tx.isTransfer) return 3;
+        return 4;
+    };
+
     txList.sort((a, b) => {
         if (a.ts !== b.ts) return a.ts - b.ts;
-        if (a.isTransfer && b.isTransfer) {
-            if (a.type === 'XUẤT' && b.type === 'NHẬP') return -1;
-            if (a.type === 'NHẬP' && b.type === 'XUẤT') return 1;
-        }
+        const pA = getTxPriority(a);
+        const pB = getTxPriority(b);
+        if (pA !== pB) return pA - pB;
         return a.order - b.order;
     });
 
     const invMap = new Map();
     const batchesMap = new Map();
+    const locationDeficit = {};
     const transferPool = {};
     const logs = [];
+
+    const buildTransferKey = (ma, p, ts) => {
+        const pClean = String(p || '').trim().toUpperCase();
+        if (!pClean || pClean === '-') return `${ma}|NO_P_${ts}`;
+        return `${ma}|${pClean}`;
+    };
+
+    const pushBatchWithDeficit = (key, batch) => {
+        if (!batch || batch.sl <= EPS) return;
+        const def = locationDeficit[key] || 0;
+        if (def > EPS) {
+            if (batch.sl <= def + EPS) {
+                locationDeficit[key] = Math.max(0, def - batch.sl);
+                return;
+            }
+            batch = { dateNum: batch.dateNum, dateStr: batch.dateStr, sl: batch.sl - def };
+            locationDeficit[key] = 0;
+        }
+        batchesMap.get(key).push(batch);
+    };
 
     for (const tx of txList) {
         logs.push(tx);
@@ -504,29 +525,33 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
         if (tx.type === 'NHẬP') {
             row.nhap += tx.sl;
             if (tx.isTransfer) {
-                const transferKey = `${tx.ma}|${tx.p}`;
-                const pool = transferPool[transferKey] || transferPool[tx.p];
+                const transferKey = buildTransferKey(tx.ma, tx.p, tx.ts);
+                const pool = transferPool[transferKey];
+                if (pool && pool.length > 0 && tx.ts > 0) {
+                    while (pool.length > 0 && pool[0].exportTs > 0 && tx.ts - pool[0].exportTs > 14 * 86400000) {
+                        pool.shift();
+                    }
+                }
                 let needed = tx.sl;
                 if (pool && pool.length > 0) {
-                    while (pool.length > 0 && needed > 0) {
+                    while (pool.length > 0 && needed > EPS) {
                         const slice = pool[0];
-                        if (slice.sl <= needed) {
-                            batches.push({ dateNum: slice.dateNum, dateStr: slice.dateStr, sl: slice.sl });
-                            needed -= slice.sl;
+                        if (slice.sl <= needed + EPS) {
+                            pushBatchWithDeficit(key, { dateNum: slice.dateNum, dateStr: slice.dateStr, sl: slice.sl });
+                            needed = Math.max(0, needed - slice.sl);
                             pool.shift();
                         } else {
-                            batches.push({ dateNum: slice.dateNum, dateStr: slice.dateStr, sl: needed });
+                            pushBatchWithDeficit(key, { dateNum: slice.dateNum, dateStr: slice.dateStr, sl: needed });
                             slice.sl -= needed;
                             needed = 0;
                         }
                     }
                 }
-                if (needed > 0) {
-                    const fb = itemFirstImport[tx.ma] || { dateNum: tx.ts, dateStr: tx.dateStr };
-                    batches.push({ dateNum: fb.dateNum, dateStr: fb.dateStr, sl: needed });
+                if (needed > EPS) {
+                    pushBatchWithDeficit(key, { dateNum: tx.ts, dateStr: tx.dateStr, sl: needed });
                 }
-            } else {
-                batches.push({ dateNum: tx.ts, dateStr: tx.dateStr, sl: tx.sl });
+            } else if (tx.sl > EPS) {
+                pushBatchWithDeficit(key, { dateNum: tx.ts, dateStr: tx.dateStr, sl: tx.sl });
             }
         } else {
             row.xuat += tx.sl;
@@ -535,11 +560,11 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
             if (batches.length > 1 && batches[0].dateNum > batches[batches.length - 1].dateNum) {
                 batches.sort((a, b) => a.dateNum - b.dateNum);
             }
-            while (batches.length > 0 && deductLeft > 0) {
+            while (batches.length > 0 && deductLeft > EPS) {
                 const b = batches[0];
-                if (b.sl <= deductLeft) {
+                if (b.sl <= deductLeft + EPS) {
                     transferredSlices.push({ dateNum: b.dateNum, dateStr: b.dateStr, sl: b.sl });
-                    deductLeft -= b.sl;
+                    deductLeft = Math.max(0, deductLeft - b.sl);
                     batches.shift();
                 } else {
                     transferredSlices.push({ dateNum: b.dateNum, dateStr: b.dateStr, sl: deductLeft });
@@ -547,16 +572,21 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
                     deductLeft = 0;
                 }
             }
-            if (deductLeft > 0) {
-                const fb = itemFirstImport[tx.ma] || { dateNum: tx.ts, dateStr: tx.dateStr };
-                transferredSlices.push({ dateNum: fb.dateNum, dateStr: fb.dateStr, sl: deductLeft });
+            if (deductLeft > EPS) {
+                locationDeficit[key] = (locationDeficit[key] || 0) + deductLeft;
+                transferredSlices.push({ dateNum: tx.ts, dateStr: tx.dateStr, sl: deductLeft });
             }
             if (tx.isTransfer) {
-                const transferKey = `${tx.ma}|${tx.p}`;
+                const transferKey = buildTransferKey(tx.ma, tx.p, tx.ts);
                 if (!transferPool[transferKey]) transferPool[transferKey] = [];
-                transferPool[transferKey].push(...transferredSlices);
-                if (!transferPool[tx.p]) transferPool[tx.p] = [];
-                transferPool[tx.p].push(...transferredSlices);
+                transferredSlices.forEach((s) => {
+                    transferPool[transferKey].push({
+                        dateNum: s.dateNum,
+                        dateStr: s.dateStr,
+                        sl: s.sl,
+                        exportTs: tx.ts,
+                    });
+                });
             }
         }
     }
@@ -566,7 +596,25 @@ function buildStoreFromSheets({ nhapRows, xuatRows, dataRows, mvtRows }) {
         i.nhap = round3(i.nhap);
         i.xuat = round3(i.xuat);
         i.ton = round3(i.nhap - i.xuat);
-        const batches = (batchesMap.get(`${i.ma}|${i.kho}|${i.vt}`) || []).sort((a, b) => a.dateNum - b.dateNum);
+        const rawBatches = (batchesMap.get(`${i.ma}|${i.kho}|${i.vt}`) || [])
+            .filter((b) => b.sl > EPS)
+            .map((b) => ({ dateNum: b.dateNum, dateStr: b.dateStr, sl: b.sl }))
+            .sort((a, b) => a.dateNum - b.dateNum);
+        if (i.ton > EPS && rawBatches.length > 0) {
+            const batchSum = rawBatches.reduce((acc, b) => acc + b.sl, 0);
+            let excess = batchSum - i.ton;
+            while (excess > EPS && rawBatches.length > 0) {
+                if (rawBatches[0].sl <= excess + EPS) {
+                    excess -= rawBatches[0].sl;
+                    rawBatches.shift();
+                } else {
+                    rawBatches[0].sl -= excess;
+                    excess = 0;
+                }
+            }
+        }
+        const datedBatches = rawBatches.filter((b) => b.dateNum > 0);
+        const batches = datedBatches.length > 0 ? datedBatches : rawBatches;
         const oldest = i.ton > 0 && batches[0] ? batches[0] : null;
         const ageDays = oldest && oldest.dateNum > 0
             ? Math.max(0, Math.floor((nowTime - oldest.dateNum) / 86400000))

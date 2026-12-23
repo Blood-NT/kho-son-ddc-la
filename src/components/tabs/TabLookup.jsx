@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { useWarehouse } from '../../context/WarehouseContext';
 import { getInitialSortAsc, sortArrayByKey } from '../../utils/helpers';
+import MsdsButton from '../common/MsdsButton';
 import SortTh from '../common/SortTh';
 
 export default function TabLookup() {
@@ -69,12 +70,13 @@ export default function TabLookup() {
                 currentSort={sort}
                 onSort={handleSort}
               />
+              <th className="py-3 text-center">{t('MSDS')}</th>
             </tr>
           </thead>
           <tbody>
             {rows.length === 0 ? (
               <tr>
-                <td colSpan={5} className="p-8 text-gray-400 italic text-center font-bold">
+                <td colSpan={6} className="p-8 text-gray-400 italic text-center font-bold">
                   Không tìm thấy danh mục vật tư phù hợp
                 </td>
               </tr>
@@ -86,6 +88,9 @@ export default function TabLookup() {
                   <td className="font-bold text-red-700">{i.dvt1}</td>
                   <td className="font-black text-base text-gray-800">{i.slqd}</td>
                   <td className="font-bold text-gray-700">{i.dvt2}</td>
+                  <td className="text-center">
+                    <MsdsButton ma={i.ma} ten={i.ten} />
+                  </td>
                 </tr>
               ))
             )}

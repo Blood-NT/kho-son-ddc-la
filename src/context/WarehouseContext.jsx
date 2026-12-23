@@ -1,5 +1,9 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { fetchAllWarehouseData } from '../services/dataService';
+import {
+  fetchAllWarehouseData,
+  fetchMsdsCatalog,
+  MSDS_DRIVE_FOLDER_URL,
+} from '../services/dataService';
 import { translate } from '../utils/translations';
 
 const WarehouseContext = createContext(null);
@@ -12,6 +16,11 @@ export function WarehouseProvider({ children }) {
     mvtDict: {},
     mvtList: [],
   });
+
+  const [msdsDict, setMsdsDict] = useState({});
+  const [msdsFolderUrl, setMsdsFolderUrl] = useState(MSDS_DRIVE_FOLDER_URL);
+  const [msdsRestricted, setMsdsRestricted] = useState(false);
+  const [msdsTarget, setMsdsTarget] = useState(null);
 
   const [loading, setLoading] = useState(true);
   const [lastUpdated, setLastUpdated] = useState(null);
@@ -53,11 +62,33 @@ export function WarehouseProvider({ children }) {
 
   const closeModal = useCallback(() => setModal(null), []);
 
+  const openMsdsModal = useCallback((ma, ten = '', initialIdx = 0) => {
+    setMsdsTarget({ ma, ten, initialIdx });
+  }, []);
+
+  const closeMsdsModal = useCallback(() => {
+    setMsdsTarget(null);
+  }, []);
+
   const t = useCallback((key) => translate(key, lang), [lang]);
 
   const loadData = useCallback(
-    async (showOverlay = true) => {
+    async (showOverlay = true, forceMsds = true) => {
       if (showOverlay) setLoading(true);
+
+      // Tải song song danh mục MSDS không chặn hiển thị bảng tồn kho CSV
+      fetchMsdsCatalog(Boolean(forceMsds))
+        .then((msdsRes) => {
+          if (msdsRes) {
+            setMsdsDict(msdsRes.msdsDict || {});
+            if (msdsRes.folderUrl) setMsdsFolderUrl(msdsRes.folderUrl);
+            setMsdsRestricted(Boolean(msdsRes.folderRestricted));
+          }
+        })
+        .catch(() => {
+          // ignore
+        });
+
       try {
         const nextStore = await fetchAllWarehouseData();
         setStore(nextStore);
@@ -72,12 +103,18 @@ export function WarehouseProvider({ children }) {
   );
 
   useEffect(() => {
-    loadData(true);
+    loadData(true, false);
   }, [loadData]);
 
   const value = useMemo(
     () => ({
       store,
+      msdsDict,
+      msdsFolderUrl,
+      msdsRestricted,
+      msdsTarget,
+      openMsdsModal,
+      closeMsdsModal,
       loading,
       lastUpdated,
       activeTab,
@@ -96,6 +133,12 @@ export function WarehouseProvider({ children }) {
     }),
     [
       store,
+      msdsDict,
+      msdsFolderUrl,
+      msdsRestricted,
+      msdsTarget,
+      openMsdsModal,
+      closeMsdsModal,
       loading,
       lastUpdated,
       activeTab,

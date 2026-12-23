@@ -7,6 +7,7 @@ import { CSS2DObject, CSS2DRenderer } from 'three/addons/renderers/CSS2DRenderer
 import khoLanhStlUrl from '../../../kho LẠNH DDC.stl?url';
 import khoX6StlUrl from '../../../kho x6 ddc.stl?url';
 import { formatNum } from '../../utils/helpers';
+import MsdsButton from '../common/MsdsButton';
 import {
   computeItemContainerSummary,
   createPaintContainerMesh,
@@ -1153,6 +1154,7 @@ export default function Warehouse3DView({
                             </span>
                           </div>
                         </div>
+                        <MsdsButton ma={item.ma} ten={item.ten} compact />
                       </div>
 
                       <div className="text-xs text-red-100 mt-1.5 leading-snug">{item.ten}</div>

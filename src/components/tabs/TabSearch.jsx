@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { useWarehouse } from '../../context/WarehouseContext';
 import { formatNum, getInitialSortAsc, sortArrayByKey } from '../../utils/helpers';
 import AgeBadge from '../common/AgeBadge';
+import MsdsButton from '../common/MsdsButton';
 import SortTh from '../common/SortTh';
 
 export default function TabSearch() {
@@ -66,12 +67,13 @@ export default function TabSearch() {
               <SortTh label={t('Kho')} sortKey="kho" currentSort={sort} onSort={handleSort} />
               <SortTh label={t('Vị trí')} sortKey="vt" currentSort={sort} onSort={handleSort} />
               <SortTh label={t('Tuổi tồn')} sortKey="ageDays" currentSort={sort} onSort={handleSort} />
+              <th className="py-3 text-center">{t('MSDS')}</th>
             </tr>
           </thead>
           <tbody>
             {rows.length === 0 ? (
               <tr>
-                <td colSpan={8} className="p-8 text-gray-400 italic text-center font-bold">
+                <td colSpan={9} className="p-8 text-gray-400 italic text-center font-bold">
                   Không tìm thấy dữ liệu sơn phù hợp
                 </td>
               </tr>
@@ -94,6 +96,9 @@ export default function TabSearch() {
                   </td>
                   <td>
                     <AgeBadge ton={i.ton} ageDays={i.ageDays} ageStatus={i.ageStatus} />
+                  </td>
+                  <td className="text-center">
+                    <MsdsButton ma={i.ma} ten={i.ten} />
                   </td>
                 </tr>
               ))

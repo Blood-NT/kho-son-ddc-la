@@ -1,10 +1,12 @@
 import React from 'react';
 import Header from './components/Header';
 import CustomModal from './components/modals/CustomModal';
+import MsdsModal from './components/modals/MsdsModal';
 import Toast from './components/modals/Toast';
 import Sidebar from './components/Sidebar';
 import TabLayout from './components/tabs/TabLayout';
 import TabLookup from './components/tabs/TabLookup';
+import TabMsds from './components/tabs/TabMsds';
 import TabOverview from './components/tabs/TabOverview';
 import TabReport from './components/tabs/TabReport';
 import TabSearch from './components/tabs/TabSearch';
@@ -39,12 +41,14 @@ function WarehouseShell() {
         <div className="flex-1 p-4 md:p-6 overflow-hidden flex flex-col bg-[#fcfcfc]">
           {activeTab === 'search' && <TabSearch />}
           {activeTab === 'lookup' && <TabLookup />}
+          {activeTab === 'msds' && <TabMsds />}
           {activeTab === 'overview' && <TabOverview />}
           {activeTab === 'report' && <TabReport />}
           {activeTab === 'layout' && <TabLayout />}
         </div>
       </main>
 
+      <MsdsModal />
       <CustomModal />
       <Toast />
     </div>

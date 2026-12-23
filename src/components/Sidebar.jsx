@@ -5,6 +5,7 @@ import { formatNum } from '../utils/helpers';
 export const MENU_TITLES = {
   search: 'TÌM KIẾM SƠN',
   lookup: 'TRA CỨU SƠN',
+  msds: 'TÀI LIỆU MSDS',
   overview: 'TỔNG QUAN KHO',
   report: 'BÁO CÁO',
   layout: 'LAYOUT KHO',
@@ -117,6 +118,11 @@ export default function Sidebar() {
           <div onClick={() => handleNav('lookup')} className={itemCls('lookup')}>
             <i className="fa-solid fa-book w-5"></i>
             <span>{t('TRA CỨU SƠN')}</span>
+          </div>
+
+          <div onClick={() => handleNav('msds')} className={itemCls('msds')}>
+            <i className="fa-solid fa-file-shield w-5 text-blue-600"></i>
+            <span>{t('TÀI LIỆU MSDS')}</span>
           </div>
 
           <div onClick={() => handleNav('overview')} className={itemCls('overview')}>
